@@ -52,6 +52,7 @@
 
 | Target | Scale / Scope | Verification & Benchmark Summary | Status |
 | :--- | :--- | :--- | :--- |
+| [kerembsd/acme-rs](https://github.com/kerembsd/acme-rs) | `10,099` lines of POSIX shell (`acmesh-official/acme.sh`) | `28/28` Tier A + `15/15` RFC 8555 ACME v2 E2E parity; `4.59x` faster on `--version` / `1.49x` on mock `--issue` | [![CI](https://github.com/kerembsd/acme-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/kerembsd/acme-rs/actions/workflows/ci.yml) |
 | [kerembsd/neofetch-rs](https://github.com/kerembsd/neofetch-rs) | `11,592` lines of Bash | `3.8x–4.1x` faster on `--version` / `--help`; `1.28x–1.40x` faster on `--stdout --config none`; `--off --stdout` parity verified | [![CI](https://github.com/kerembsd/neofetch-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/kerembsd/neofetch-rs/actions/workflows/ci.yml) |
 | [kerembsd/archinstall-tui-rs](https://github.com/kerembsd/archinstall-tui-rs) | `3,815` lines of Bash (`kerembsd/archinstall_tui`) | Full interactive TUI transpiled and verified end-to-end on an Arch Linux live-ISO VM | [![CI](https://github.com/kerembsd/archinstall-tui-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/kerembsd/archinstall-tui-rs/actions/workflows/ci.yml) |
 | [dylanaraps/pure-bash-bible](https://github.com/dylanaraps/pure-bash-bible) | `76` Bash snippets | `76/76` compiled; `73/76` exact output match on macOS Bash 5.3 (3 documented macOS `/dev/fd` & `compat44` edge diffs) | `76/76 compiled` |
