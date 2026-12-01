@@ -403,3 +403,31 @@ done
     );
     syn::parse_file(&rust_code).expect("valid syn::File");
 }
+
+#[test]
+fn emits_word_split_for_unquoted_command_and_clean_for_item_ident() {
+    let src = r#"#!/usr/bin/env bash
+_CURL="curl --silent"
+$_CURL --version
+for _hex_code in 41 42; do
+  _hex_code="x"
+  echo "$_hex_code"
+done
+x="$(eval 'echo hi')"
+"#;
+    let ir = parse_str_to_ir(src, "cmd_split.sh").expect("parse");
+    let rust_code = generate_rust(&ir).expect("generate rust");
+    assert!(
+        rust_code.contains("split_words"),
+        "expected IFS word splitting for unquoted $_CURL in:\n{rust_code}"
+    );
+    assert!(
+        !rust_code.contains("__for_item__"),
+        "unexpected double underscore in loop ident:\n{rust_code}"
+    );
+    assert!(
+        rust_code.contains("eval_bash_str"),
+        "expected in-process eval in:\n{rust_code}"
+    );
+    syn::parse_file(&rust_code).expect("valid syn::File");
+}

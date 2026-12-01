@@ -1,7 +1,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::{find_in_path_with, split_words, RuntimeResult, ShellState};
+use crate::{
+    find_in_path_with, split_words, RedirectMode, RedirectSpec, RuntimeResult, ShellState,
+};
 
 impl ShellState {
     /// Evaluates an in-memory Bash snippet (used for `eval "$var"`).
@@ -19,20 +21,23 @@ impl ShellState {
         let canon = match fs::canonicalize(&resolved) {
             Ok(p) => p,
             Err(_) => {
-                eprintln!("bash: {path}: No such file or directory");
+                self.emit_builtin_stderr(
+                    &format!("bash: {path}: No such file or directory\n"),
+                    &[],
+                );
                 return Ok(self.set_status(1));
             }
         };
 
         if self.source_stack.contains(&canon) {
-            eprintln!("bash: {path}: circular source detected");
+            self.emit_builtin_stderr(&format!("bash: {path}: circular source detected\n"), &[]);
             return Ok(self.set_status(1));
         }
 
         let content = match fs::read_to_string(&canon) {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("bash: {path}: {e}");
+                self.emit_builtin_stderr(&format!("bash: {path}: {e}\n"), &[]);
                 return Ok(self.set_status(1));
             }
         };
@@ -319,18 +324,25 @@ impl ShellState {
     }
 
     fn exec_sourced_simple(&mut self, line: &str) -> RuntimeResult<Option<i32>> {
-        let toks = self.parse_sourced_tokens(line);
-        if toks.is_empty() {
+        let (toks, redirs) = self.parse_sourced_tokens_and_redirs(line);
+        if toks.is_empty() && redirs.is_empty() {
             return Ok(None);
         }
 
         // Handle simple `VAR=val` assignment (without command prefix).
-        if toks.len() == 1 && is_assignment_token(&toks[0]) {
+        if redirs.is_empty() && toks.len() == 1 && is_assignment_token(&toks[0]) {
             if let Some((k, v)) = toks[0].split_once('=') {
                 self.set_var(k, v);
                 self.set_status(0);
                 return Ok(None);
             }
+        }
+
+        let redir_specs = build_sourced_redirect_specs(&redirs);
+        if toks.is_empty() {
+            self.apply_captured_stdio_redirects(&[], &[], &redir_specs)?;
+            self.set_status(0);
+            return Ok(None);
         }
 
         let cmd = toks[0].as_str();
@@ -345,34 +357,98 @@ impl ShellState {
             }
             "source" | "." => {
                 if let Some(p) = args.first() {
-                    let rc = self.source_file(p, &args[1..])?;
-                    self.set_status(rc);
+                    let saved_stdin = self.peek_stdin_state();
+                    if !redir_specs.is_empty() {
+                        self.push_stdin_from_redirects(&redir_specs)?;
+                        self.push_stdout_capture();
+                        self.push_stderr_capture();
+                    }
+                    let res = self.source_file(p, &args[1..]);
+                    if !redir_specs.is_empty() {
+                        let out = self.pop_stdout_capture_raw();
+                        let err = self.pop_stderr_capture_raw();
+                        self.set_stdin_state(saved_stdin);
+                        let rc = res?;
+                        self.apply_captured_stdio_redirects(&out, &err, &redir_specs)?;
+                        self.set_status(rc);
+                    } else {
+                        let rc = res?;
+                        self.set_status(rc);
+                    }
                 }
             }
             _ => {
                 if let Some(dispatch) = self.fn_dispatcher {
-                    match dispatch(self, cmd, &args) {
-                        Ok(Some(rc)) => {
-                            self.set_status(rc);
-                            return Ok(None);
+                    let saved_stdin = self.peek_stdin_state();
+                    if !redir_specs.is_empty() {
+                        self.push_stdin_from_redirects(&redir_specs)?;
+                        self.push_stdout_capture();
+                        self.push_stderr_capture();
+                    }
+                    let dispatch_res = dispatch(self, cmd, &args);
+                    if !redir_specs.is_empty() {
+                        let out = self.pop_stdout_capture_raw();
+                        let err = self.pop_stderr_capture_raw();
+                        self.set_stdin_state(saved_stdin);
+                        match dispatch_res {
+                            Ok(Some(rc)) => {
+                                self.apply_captured_stdio_redirects(&out, &err, &redir_specs)?;
+                                self.set_status(rc);
+                                return Ok(None);
+                            }
+                            Ok(None) => {}
+                            Err(err_box) => {
+                                return match err_box.downcast::<super::RuntimeError>() {
+                                    Ok(rt_err) => Err(*rt_err),
+                                    Err(other) => Err(super::RuntimeError::Io {
+                                        program: cmd.to_owned(),
+                                        source: std::io::Error::other(other.to_string()),
+                                    }),
+                                };
+                            }
                         }
-                        Ok(None) => {}
-                        Err(err) => {
-                            return match err.downcast::<super::RuntimeError>() {
-                                Ok(rt_err) => Err(*rt_err),
-                                Err(other) => Err(super::RuntimeError::Io {
-                                    program: cmd.to_owned(),
-                                    source: std::io::Error::other(other.to_string()),
-                                }),
-                            };
+                    } else {
+                        match dispatch_res {
+                            Ok(Some(rc)) => {
+                                self.set_status(rc);
+                                return Ok(None);
+                            }
+                            Ok(None) => {}
+                            Err(err_box) => {
+                                return match err_box.downcast::<super::RuntimeError>() {
+                                    Ok(rt_err) => Err(*rt_err),
+                                    Err(other) => Err(super::RuntimeError::Io {
+                                        program: cmd.to_owned(),
+                                        source: std::io::Error::other(other.to_string()),
+                                    }),
+                                };
+                            }
                         }
                     }
                 }
-                if let Some(res) = self.call_sourced_fn(cmd, &args) {
-                    let rc = res?;
-                    self.set_status(rc);
+                if self.sourced_functions.contains_key(cmd) {
+                    let saved_stdin = self.peek_stdin_state();
+                    if !redir_specs.is_empty() {
+                        self.push_stdin_from_redirects(&redir_specs)?;
+                        self.push_stdout_capture();
+                        self.push_stderr_capture();
+                    }
+                    let res = self
+                        .call_sourced_fn(cmd, &args)
+                        .expect("checked contains_key");
+                    if !redir_specs.is_empty() {
+                        let out = self.pop_stdout_capture_raw();
+                        let err = self.pop_stderr_capture_raw();
+                        self.set_stdin_state(saved_stdin);
+                        let rc = res?;
+                        self.apply_captured_stdio_redirects(&out, &err, &redir_specs)?;
+                        self.set_status(rc);
+                    } else {
+                        let rc = res?;
+                        self.set_status(rc);
+                    }
                 } else {
-                    let rc = self.run_command(cmd, &args)?;
+                    let rc = self.run_command_with_redirects(cmd, &args, &[], &redir_specs)?;
                     self.set_status(rc);
                 }
             }
@@ -381,7 +457,19 @@ impl ShellState {
     }
 
     fn parse_sourced_tokens(&mut self, input: &str) -> Vec<String> {
-        let mut out = Vec::new();
+        self.parse_sourced_tokens_and_redirs(input).0
+    }
+
+    fn parse_sourced_tokens_and_redirs(
+        &mut self,
+        input: &str,
+    ) -> (Vec<String>, Vec<OwnedSourcedRedirect>) {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum RawKind {
+            Word,
+            RedirOp,
+        }
+        let mut raw_tokens: Vec<(String, RawKind)> = Vec::new();
         let mut cur = String::new();
         let mut in_token = false;
         let mut in_single = false;
@@ -443,7 +531,7 @@ impl ShellState {
                                 let first = &self.positional_args[0];
                                 cur.push_str(first);
                                 for extra in &self.positional_args[1..] {
-                                    out.push(std::mem::take(&mut cur));
+                                    raw_tokens.push((std::mem::take(&mut cur), RawKind::Word));
                                     cur.push_str(extra);
                                 }
                                 in_token = true;
@@ -491,9 +579,71 @@ impl ShellState {
                     continue;
                 }
             }
+            if !in_single && !in_double {
+                if !in_token {
+                    if i + 3 < chars.len()
+                        && matches!(chars[i], '1' | '2')
+                        && chars[i + 1] == '>'
+                        && chars[i + 2] == '&'
+                        && matches!(chars[i + 3], '1' | '2')
+                    {
+                        let op: String = chars[i..i + 4].iter().collect();
+                        raw_tokens.push((op, RawKind::RedirOp));
+                        i += 4;
+                        continue;
+                    }
+                    if i + 2 < chars.len()
+                        && chars[i] == '&'
+                        && chars[i + 1] == '>'
+                        && chars[i + 2] == '>'
+                    {
+                        raw_tokens.push(("&>>".to_owned(), RawKind::RedirOp));
+                        i += 3;
+                        continue;
+                    }
+                    if i + 1 < chars.len() && chars[i] == '&' && chars[i + 1] == '>' {
+                        raw_tokens.push(("&>".to_owned(), RawKind::RedirOp));
+                        i += 2;
+                        continue;
+                    }
+                    if i + 2 < chars.len()
+                        && matches!(chars[i], '1' | '2')
+                        && chars[i + 1] == '>'
+                        && chars[i + 2] == '>'
+                    {
+                        let op: String = chars[i..i + 3].iter().collect();
+                        raw_tokens.push((op, RawKind::RedirOp));
+                        i += 3;
+                        continue;
+                    }
+                    if i + 1 < chars.len()
+                        && ((matches!(chars[i], '1' | '2') && chars[i + 1] == '>')
+                            || (chars[i] == '0' && chars[i + 1] == '<'))
+                    {
+                        let op: String = chars[i..i + 2].iter().collect();
+                        raw_tokens.push((op, RawKind::RedirOp));
+                        i += 2;
+                        continue;
+                    }
+                }
+                if c == '>' || c == '<' {
+                    if in_token {
+                        raw_tokens.push((std::mem::take(&mut cur), RawKind::Word));
+                        in_token = false;
+                    }
+                    if c == '>' && i + 1 < chars.len() && chars[i + 1] == '>' {
+                        raw_tokens.push((">>".to_owned(), RawKind::RedirOp));
+                        i += 2;
+                    } else {
+                        raw_tokens.push((c.to_string(), RawKind::RedirOp));
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
             if c.is_whitespace() && !in_single && !in_double {
                 if in_token {
-                    out.push(std::mem::take(&mut cur));
+                    raw_tokens.push((std::mem::take(&mut cur), RawKind::Word));
                     in_token = false;
                 }
                 i += 1;
@@ -504,9 +654,107 @@ impl ShellState {
             i += 1;
         }
         if in_token {
-            out.push(cur);
+            raw_tokens.push((cur, RawKind::Word));
         }
-        out
+
+        let mut words = Vec::new();
+        let mut redirs = Vec::new();
+        let mut idx = 0usize;
+        while idx < raw_tokens.len() {
+            let (tok, kind) = &raw_tokens[idx];
+            if *kind == RawKind::RedirOp {
+                match tok.as_str() {
+                    "2>&1" => {
+                        redirs.push(OwnedSourcedRedirect {
+                            fd: 2,
+                            kind: OwnedSourcedRedirectKind::DupOut(1),
+                        });
+                    }
+                    "1>&2" => {
+                        redirs.push(OwnedSourcedRedirect {
+                            fd: 1,
+                            kind: OwnedSourcedRedirectKind::DupOut(2),
+                        });
+                    }
+                    ">" | "1>" => {
+                        if let Some((target, _)) = raw_tokens.get(idx + 1) {
+                            redirs.push(OwnedSourcedRedirect {
+                                fd: 1,
+                                kind: OwnedSourcedRedirectKind::Truncate(target.clone()),
+                            });
+                            idx += 1;
+                        }
+                    }
+                    ">>" | "1>>" => {
+                        if let Some((target, _)) = raw_tokens.get(idx + 1) {
+                            redirs.push(OwnedSourcedRedirect {
+                                fd: 1,
+                                kind: OwnedSourcedRedirectKind::Append(target.clone()),
+                            });
+                            idx += 1;
+                        }
+                    }
+                    "2>" => {
+                        if let Some((target, _)) = raw_tokens.get(idx + 1) {
+                            redirs.push(OwnedSourcedRedirect {
+                                fd: 2,
+                                kind: OwnedSourcedRedirectKind::Truncate(target.clone()),
+                            });
+                            idx += 1;
+                        }
+                    }
+                    "2>>" => {
+                        if let Some((target, _)) = raw_tokens.get(idx + 1) {
+                            redirs.push(OwnedSourcedRedirect {
+                                fd: 2,
+                                kind: OwnedSourcedRedirectKind::Append(target.clone()),
+                            });
+                            idx += 1;
+                        }
+                    }
+                    "&>" => {
+                        if let Some((target, _)) = raw_tokens.get(idx + 1) {
+                            redirs.push(OwnedSourcedRedirect {
+                                fd: 1,
+                                kind: OwnedSourcedRedirectKind::Truncate(target.clone()),
+                            });
+                            redirs.push(OwnedSourcedRedirect {
+                                fd: 2,
+                                kind: OwnedSourcedRedirectKind::DupOut(1),
+                            });
+                            idx += 1;
+                        }
+                    }
+                    "&>>" => {
+                        if let Some((target, _)) = raw_tokens.get(idx + 1) {
+                            redirs.push(OwnedSourcedRedirect {
+                                fd: 1,
+                                kind: OwnedSourcedRedirectKind::Append(target.clone()),
+                            });
+                            redirs.push(OwnedSourcedRedirect {
+                                fd: 2,
+                                kind: OwnedSourcedRedirectKind::DupOut(1),
+                            });
+                            idx += 1;
+                        }
+                    }
+                    "<" | "0<" => {
+                        if let Some((target, _)) = raw_tokens.get(idx + 1) {
+                            redirs.push(OwnedSourcedRedirect {
+                                fd: 0,
+                                kind: OwnedSourcedRedirectKind::Input(target.clone()),
+                            });
+                            idx += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                words.push(tok.clone());
+            }
+            idx += 1;
+        }
+        (words, redirs)
     }
 
     fn expand_sourced_word(&mut self, input: &str) -> String {
@@ -537,6 +785,33 @@ impl ShellState {
             .map(str::to_owned)
             .or_else(|| std::env::var(name).ok())
     }
+}
+
+enum OwnedSourcedRedirectKind {
+    Truncate(String),
+    Append(String),
+    Input(String),
+    DupOut(u32),
+}
+
+struct OwnedSourcedRedirect {
+    fd: u32,
+    kind: OwnedSourcedRedirectKind,
+}
+
+fn build_sourced_redirect_specs(redirs: &[OwnedSourcedRedirect]) -> Vec<RedirectSpec<'_>> {
+    redirs
+        .iter()
+        .map(|r| RedirectSpec {
+            fd: r.fd,
+            mode: match &r.kind {
+                OwnedSourcedRedirectKind::Truncate(p) => RedirectMode::OutputTruncate(p.as_str()),
+                OwnedSourcedRedirectKind::Append(p) => RedirectMode::OutputAppend(p.as_str()),
+                OwnedSourcedRedirectKind::Input(p) => RedirectMode::Input(p.as_str()),
+                OwnedSourcedRedirectKind::DupOut(t) => RedirectMode::DupOutput { target_fd: *t },
+            },
+        })
+        .collect()
 }
 
 fn is_assignment_token(tok: &str) -> bool {

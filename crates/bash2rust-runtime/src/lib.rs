@@ -135,6 +135,13 @@ pub fn get_env(name: &str) -> String {
     std::env::var(name).unwrap_or_default()
 }
 
+/// Opaque snapshot of active in-process stdin override state.
+#[derive(Debug, Clone, Default)]
+pub struct StdinState {
+    buf: Option<Vec<u8>>,
+    pipe: Option<std::sync::Arc<std::sync::Mutex<io::PipeReader>>>,
+}
+
 /// Tracks mutable shell execution state (`$?`, `set -euo pipefail`, `IFS`, global vars/arrays, capture stack) in generated binaries.
 #[derive(Debug, Clone)]
 pub struct ShellState {
@@ -156,7 +163,9 @@ pub struct ShellState {
     pub source_stack: Vec<std::path::PathBuf>,
     pub sourced_functions: HashMap<String, Vec<String>>,
     pub stdout_capture_stack: Vec<Vec<u8>>,
+    pub stderr_capture_stack: Vec<Vec<u8>>,
     pub stdin_override: Option<Vec<u8>>,
+    stdin_pipe: Option<std::sync::Arc<std::sync::Mutex<io::PipeReader>>>,
     pub positional_args: Vec<String>,
     pub last_arg: String,
     pub func_stack: Vec<String>,
@@ -177,6 +186,8 @@ impl Default for ShellState {
         let seed = (std::process::id() as u64)
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
+        let mut vars = HashMap::new();
+        vars.insert("IFS".to_owned(), " \t\n".to_owned());
         Self {
             last_status: 0,
             errexit: false,
@@ -187,8 +198,8 @@ impl Default for ShellState {
             noglob: false,
             shopt_checkwinsize: false,
             shopt_extdebug: false,
-            ifs: None,
-            vars: HashMap::new(),
+            ifs: Some(" \t\n".to_owned()),
+            vars,
             arrays: HashMap::new(),
             assoc_arrays: HashMap::new(),
             namerefs: HashMap::new(),
@@ -196,7 +207,9 @@ impl Default for ShellState {
             source_stack: Vec::new(),
             sourced_functions: HashMap::new(),
             stdout_capture_stack: Vec::new(),
+            stderr_capture_stack: Vec::new(),
             stdin_override: None,
+            stdin_pipe: None,
             positional_args: Vec::new(),
             last_arg: std::env::args().next().unwrap_or_default(),
             func_stack: Vec::new(),
@@ -476,6 +489,17 @@ impl ShellState {
         code
     }
 
+    /// Updates an in-process pipeline exit status accumulator honoring `pipefail`.
+    pub fn update_pipeline_rc(&self, pipe_rc: &mut i32) {
+        if self.pipefail {
+            if self.last_status != 0 {
+                *pipe_rc = self.last_status;
+            }
+        } else {
+            *pipe_rc = self.last_status;
+        }
+    }
+
     /// Returns `$?` formatted as a decimal string.
     pub fn status_string(&self) -> String {
         self.last_status.to_string()
@@ -494,6 +518,9 @@ impl ShellState {
             let seed = val.trim().parse::<u64>().unwrap_or(0);
             self.random_state.set(seed);
             return;
+        }
+        if target == "IFS" {
+            self.ifs = Some(val.clone());
         }
         self.vars.insert(target, val);
     }
@@ -643,7 +670,11 @@ impl ShellState {
     /// Appends `suffix` to a global shell variable.
     pub fn append_var(&mut self, name: &str, suffix: &str) {
         let target = self.resolve_nameref(name).to_owned();
-        self.vars.entry(target).or_default().push_str(suffix);
+        let entry = self.vars.entry(target.clone()).or_default();
+        entry.push_str(suffix);
+        if target == "IFS" {
+            self.ifs = Some(entry.clone());
+        }
     }
 
     /// Unsets a global shell variable/array (and clears `ifs` if `name == "IFS"`).
@@ -740,62 +771,128 @@ impl ShellState {
 
     /// Evaluates a Bash integer arithmetic expression (`$(( ... ))`, `(( ... ))`, `for (( ... ))`).
     pub fn eval_arith(&mut self, expr: &str) -> i64 {
+        self.eval_arith_inner(expr, true, 0)
+    }
+
+    /// Evaluates a Bash integer arithmetic expression without expanding `$` parameter references.
+    pub fn eval_arith_no_expand(&mut self, expr: &str) -> i64 {
+        self.eval_arith_inner(expr, false, 0)
+    }
+
+    fn eval_arith_inner(&mut self, expr: &str, expand_dollar: bool, depth: usize) -> i64 {
+        if depth > 32 {
+            return 0;
+        }
         let trimmed = expr.trim();
         if trimmed.is_empty() {
             return 0;
         }
-        if trimmed.contains("$(") {
-            let expanded = self.expand_arith_cmd_subst(trimmed);
-            let mut parser = ArithParser::new(&expanded, self);
+        if expand_dollar && trimmed.contains('$') {
+            let expanded = self.expand_arith_expr(trimmed, depth);
+            let expanded_trimmed = expanded.trim();
+            if expanded_trimmed.is_empty() {
+                return 0;
+            }
+            let mut parser = ArithParser::new(expanded_trimmed, self, depth);
             return parser.parse_comma();
         }
-        let mut parser = ArithParser::new(trimmed, self);
+        let mut parser = ArithParser::new(trimmed, self, depth);
         parser.parse_comma()
     }
 
-    fn expand_arith_cmd_subst(&mut self, expr: &str) -> String {
+    fn read_arith_var_str(&self, name: &str) -> String {
+        if let Some(v) = self.resolve_special_var(name, 0) {
+            return v;
+        }
+        let target = self.resolve_nameref(name);
+        self.vars
+            .get(target)
+            .cloned()
+            .or_else(|| std::env::var(target).ok())
+            .unwrap_or_default()
+    }
+
+    fn expand_arith_expr(&mut self, expr: &str, depth: usize) -> String {
         let bytes = expr.as_bytes();
         let mut out = String::with_capacity(expr.len());
         let mut i = 0usize;
         while i < bytes.len() {
-            if bytes[i] == b'$'
-                && i + 1 < bytes.len()
-                && bytes[i + 1] == b'('
-                && !(i + 2 < bytes.len() && bytes[i + 2] == b'(')
-            {
-                let mut depth = 1usize;
-                let mut j = i + 2;
-                let mut in_single = false;
-                let mut in_double = false;
-                while j < bytes.len() && depth > 0 {
-                    let b = bytes[j];
-                    if b == b'\\' && !in_single && j + 1 < bytes.len() {
-                        j += 2;
+            if bytes[i] == b'$' && i + 1 < bytes.len() {
+                if bytes[i + 1] == b'(' && i + 2 < bytes.len() && bytes[i + 2] == b'(' {
+                    if let Some(end) = find_arith_double_paren_end(bytes, i + 3) {
+                        let inner = &expr[i + 3..end];
+                        let val = self.eval_arith_inner(inner, true, depth + 1);
+                        out.push_str(&val.to_string());
+                        i = end + 2;
                         continue;
                     }
-                    if b == b'\'' && !in_double {
-                        in_single = !in_single;
-                    } else if b == b'"' && !in_single {
-                        in_double = !in_double;
-                    } else if !in_single && !in_double {
-                        if b == b'(' {
-                            depth += 1;
-                        } else if b == b')' {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
+                }
+                if bytes[i + 1] == b'(' && !(i + 2 < bytes.len() && bytes[i + 2] == b'(') {
+                    let mut pdepth = 1usize;
+                    let mut j = i + 2;
+                    let mut in_single = false;
+                    let mut in_double = false;
+                    while j < bytes.len() && pdepth > 0 {
+                        let b = bytes[j];
+                        if b == b'\\' && !in_single && j + 1 < bytes.len() {
+                            j += 2;
+                            continue;
+                        }
+                        if b == b'\'' && !in_double {
+                            in_single = !in_single;
+                        } else if b == b'"' && !in_single {
+                            in_double = !in_double;
+                        } else if !in_single && !in_double {
+                            if b == b'(' {
+                                pdepth += 1;
+                            } else if b == b')' {
+                                pdepth -= 1;
+                                if pdepth == 0 {
+                                    break;
+                                }
                             }
                         }
+                        j += 1;
                     }
-                    j += 1;
+                    if pdepth == 0 {
+                        let inner = &expr[i + 2..j];
+                        self.push_stdout_capture();
+                        let _ = self.eval_bash_str(inner);
+                        let captured = self.pop_stdout_capture();
+                        out.push_str(captured.trim());
+                        i = j + 1;
+                        continue;
+                    }
                 }
-                if depth == 0 {
-                    let inner = &expr[i + 2..j];
-                    self.push_stdout_capture();
-                    let _ = self.eval_bash_str(inner);
-                    let captured = self.pop_stdout_capture();
-                    out.push_str(captured.trim());
-                    i = j + 1;
+                if bytes[i + 1] == b'{' {
+                    if let Some(end) = find_arith_brace_end(bytes, i + 2) {
+                        let inner = expr[i + 2..end].trim();
+                        let expanded = {
+                            let mut parser = ArithParser::new("", self, depth);
+                            parser.eval_arith_param(inner)
+                        };
+                        out.push_str(&expanded);
+                        i = end + 1;
+                        continue;
+                    }
+                }
+                if bytes[i + 1].is_ascii_digit()
+                    || matches!(bytes[i + 1], b'@' | b'*' | b'#' | b'?')
+                {
+                    let name = (bytes[i + 1] as char).to_string();
+                    out.push_str(&self.read_arith_var_str(&name));
+                    i += 2;
+                    continue;
+                }
+                if bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_' {
+                    let mut j = i + 2;
+                    while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
+                    {
+                        j += 1;
+                    }
+                    let name = &expr[i + 1..j];
+                    out.push_str(&self.read_arith_var_str(name));
+                    i = j;
                     continue;
                 }
             }
@@ -824,9 +921,25 @@ impl ShellState {
         self.stdout_capture_stack.pop().unwrap_or_default()
     }
 
-    /// Sets the active `stdin_override` buffer for the next command/stage.
+    /// Sets the active stdin pipe from `data` for the current command/stage (POSIX pipe FD semantics).
     pub fn push_stdin_override(&mut self, data: Vec<u8>) {
-        self.stdin_override = Some(data);
+        self.stdin_override = None;
+        if let Ok((reader, mut writer)) = io::pipe() {
+            if data.is_empty() {
+                drop(writer);
+            } else if data.len() <= 8192 {
+                let _ = writer.write_all(&data);
+                drop(writer);
+            } else {
+                std::thread::spawn(move || {
+                    let _ = writer.write_all(&data);
+                });
+            }
+            self.stdin_pipe = Some(std::sync::Arc::new(std::sync::Mutex::new(reader)));
+        } else {
+            self.stdin_pipe = None;
+            self.stdin_override = Some(data);
+        }
     }
 
     /// Takes and clears the active `stdin_override` buffer.
@@ -834,9 +947,55 @@ impl ShellState {
         self.stdin_override.take()
     }
 
-    /// Sets or clears the active `stdin_override` buffer.
+    /// Sets or clears the active `stdin_override` buffer (and clears any active stdin pipe when `None`).
     pub fn set_stdin_override(&mut self, data: Option<Vec<u8>>) {
+        if data.is_none() {
+            self.stdin_pipe = None;
+        }
         self.stdin_override = data;
+    }
+
+    /// Snapshots buffer and pipe stdin state without clearing it.
+    pub fn peek_stdin_state(&self) -> StdinState {
+        StdinState {
+            buf: self.stdin_override.clone(),
+            pipe: self.stdin_pipe.clone(),
+        }
+    }
+
+    /// Takes and clears both buffer and pipe stdin state.
+    pub fn take_stdin_state(&mut self) -> StdinState {
+        StdinState {
+            buf: self.stdin_override.take(),
+            pipe: self.stdin_pipe.take(),
+        }
+    }
+
+    /// Restores buffer and pipe stdin state.
+    pub fn set_stdin_state(&mut self, state: StdinState) {
+        self.stdin_override = state.buf;
+        self.stdin_pipe = state.pipe;
+    }
+
+    /// Clears any active stdin override or pipe state.
+    pub fn clear_stdin_state(&mut self) {
+        self.stdin_override = None;
+        self.stdin_pipe = None;
+    }
+
+    fn clone_stdin_pipe(&self) -> RuntimeResult<Option<io::PipeReader>> {
+        let Some(ref arc) = self.stdin_pipe else {
+            return Ok(None);
+        };
+        let guard = arc.lock().map_err(|_| RuntimeError::Io {
+            program: "stdin".to_owned(),
+            source: io::Error::other("stdin pipe lock poisoned"),
+        })?;
+        let cloned = guard.try_clone().map_err(|source| RuntimeError::Io {
+            program: "stdin".to_owned(),
+            source,
+        })?;
+        Ok(Some(cloned))
     }
 
     /// Updates the active positional arguments (`$1`..`$N`, `$@`, `$#`).
@@ -869,54 +1028,144 @@ impl ShellState {
         Ok(())
     }
 
+    /// Pushes a new in-process stderr capture buffer onto the stack.
+    pub fn push_stderr_capture(&mut self) {
+        self.stderr_capture_stack.push(Vec::new());
+    }
+
+    /// Pops the top stderr capture buffer as raw bytes.
+    pub fn pop_stderr_capture_raw(&mut self) -> Vec<u8> {
+        self.stderr_capture_stack.pop().unwrap_or_default()
+    }
+
+    /// Evaluates an in-memory Bash snippet with explicit stdio redirections.
+    pub fn eval_bash_str_with_redirects(
+        &mut self,
+        src: &str,
+        redirects: &[RedirectSpec<'_>],
+    ) -> RuntimeResult<i32> {
+        if redirects.is_empty() {
+            return self.eval_bash_str(src);
+        }
+        let saved_stdin = self.peek_stdin_state();
+        self.push_stdin_from_redirects(redirects)?;
+        self.push_stdout_capture();
+        self.push_stderr_capture();
+        let res = self.eval_bash_str(src);
+        let stdout_captured = self.pop_stdout_capture_raw();
+        let stderr_captured = self.pop_stderr_capture_raw();
+        self.set_stdin_state(saved_stdin);
+        let rc = res?;
+        self.apply_captured_stdio_redirects(&stdout_captured, &stderr_captured, redirects)?;
+        Ok(rc)
+    }
+
     /// Routes captured stdout from an in-process function call according to `redirects`.
     pub fn apply_captured_redirects(
         &mut self,
         captured: &[u8],
         redirects: &[RedirectSpec<'_>],
     ) -> RuntimeResult<()> {
-        let mut fd1_mode: Option<RedirectMode<'_>> = None;
+        self.apply_captured_stdio_redirects(captured, &[], redirects)
+    }
+
+    /// Routes captured stdout and stderr from an in-process call according to `redirects`.
+    pub fn apply_captured_stdio_redirects(
+        &mut self,
+        stdout_captured: &[u8],
+        stderr_captured: &[u8],
+        redirects: &[RedirectSpec<'_>],
+    ) -> RuntimeResult<()> {
+        #[derive(Clone, Copy)]
+        enum Dest<'a> {
+            Stdout,
+            Stderr,
+            File(&'a str),
+        }
+
+        let mut fd1_dest = Dest::Stdout;
+        let mut fd2_dest = Dest::Stderr;
         for spec in redirects {
-            if spec.fd == 1 {
-                fd1_mode = Some(spec.mode);
+            match (spec.fd, spec.mode) {
+                (1, RedirectMode::OutputTruncate(path)) => {
+                    if path != "/dev/null" {
+                        let _ = open_output_truncate(path)?;
+                    }
+                    fd1_dest = Dest::File(path);
+                }
+                (1, RedirectMode::OutputAppend(path)) => {
+                    fd1_dest = Dest::File(path);
+                }
+                (1, RedirectMode::DupStdoutToStderr)
+                | (1, RedirectMode::DupOutput { target_fd: 2 }) => {
+                    fd1_dest = fd2_dest;
+                }
+                (2, RedirectMode::OutputTruncate(path)) => {
+                    if path != "/dev/null" {
+                        let _ = open_output_truncate(path)?;
+                    }
+                    fd2_dest = Dest::File(path);
+                }
+                (2, RedirectMode::OutputAppend(path)) => {
+                    fd2_dest = Dest::File(path);
+                }
+                (2, RedirectMode::DupOutput { target_fd: 1 }) => {
+                    fd2_dest = fd1_dest;
+                }
+                _ => {}
             }
         }
-        match fd1_mode {
-            Some(RedirectMode::OutputTruncate(path)) => {
-                fs::write(path, captured).map_err(|source| RuntimeError::Io {
+
+        let route_one = |shell: &mut Self, bytes: &[u8], dest: Dest<'_>| -> RuntimeResult<()> {
+            match dest {
+                Dest::Stdout => shell.route_captured_stream_bytes(bytes, true, None),
+                Dest::Stderr => shell.route_captured_stream_bytes(bytes, false, None),
+                Dest::File(path) => shell.route_captured_stream_bytes(bytes, false, Some(path)),
+            }
+        };
+        route_one(self, stdout_captured, fd1_dest)?;
+        route_one(self, stderr_captured, fd2_dest)?;
+        Ok(())
+    }
+
+    fn route_captured_stream_bytes(
+        &mut self,
+        bytes: &[u8],
+        to_stdout: bool,
+        file_path: Option<&str>,
+    ) -> RuntimeResult<()> {
+        if let Some(path) = file_path {
+            if path == "/dev/null" || bytes.is_empty() {
+                return Ok(());
+            }
+            let mut f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .map_err(|source| RuntimeError::Io {
                     program: path.to_owned(),
                     source,
                 })?;
+            f.write_all(bytes).map_err(|source| RuntimeError::Io {
+                program: path.to_owned(),
+                source,
+            })?;
+            return Ok(());
+        }
+        if to_stdout {
+            if let Some(top) = self.stdout_capture_stack.last_mut() {
+                top.extend_from_slice(bytes);
+            } else if !bytes.is_empty() {
+                let mut out = io::stdout().lock();
+                let _ = out.write_all(bytes);
+                let _ = out.flush();
             }
-            Some(RedirectMode::OutputAppend(path)) => {
-                let mut f = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(path)
-                    .map_err(|source| RuntimeError::Io {
-                        program: path.to_owned(),
-                        source,
-                    })?;
-                f.write_all(captured).map_err(|source| RuntimeError::Io {
-                    program: path.to_owned(),
-                    source,
-                })?;
-            }
-            Some(RedirectMode::DupStdoutToStderr)
-            | Some(RedirectMode::DupOutput { target_fd: 2 }) => {
-                let mut err = io::stderr().lock();
-                let _ = err.write_all(captured);
-                let _ = err.flush();
-            }
-            _ => {
-                if let Some(top) = self.stdout_capture_stack.last_mut() {
-                    top.extend_from_slice(captured);
-                } else if !captured.is_empty() {
-                    let mut out = io::stdout().lock();
-                    let _ = out.write_all(captured);
-                    let _ = out.flush();
-                }
-            }
+        } else if let Some(top) = self.stderr_capture_stack.last_mut() {
+            top.extend_from_slice(bytes);
+        } else if !bytes.is_empty() {
+            let mut err = io::stderr().lock();
+            let _ = err.write_all(bytes);
+            let _ = err.flush();
         }
         Ok(())
     }
@@ -971,11 +1220,19 @@ impl ShellState {
         }
         self.last_arg = next_last_arg;
 
+        let has_fd0_redir = redirects.iter().any(|r| r.fd == 0);
         let mut stdin_data = self.stdin_override.take();
+        let pipe_stdin = if !has_fd0_redir && stdin_data.is_none() {
+            self.clone_stdin_pipe()?
+        } else {
+            None
+        };
         let capture_stdout =
             !self.stdout_capture_stack.is_empty() && !redirects.iter().any(|r| r.fd == 1);
+        let capture_stderr =
+            !self.stderr_capture_stack.is_empty() && !redirects.iter().any(|r| r.fd == 2);
 
-        if stdin_data.is_none() && !capture_stdout {
+        if stdin_data.is_none() && pipe_stdin.is_none() && !capture_stdout && !capture_stderr {
             let resolved_prog;
             let mut env_with_path: Vec<(&str, &str)> = Vec::new();
             let (prog_to_run, env_to_use) =
@@ -1010,9 +1267,14 @@ impl ShellState {
 
         if stdin_data.is_some() {
             cmd.stdin(Stdio::piped());
+        } else if let Some(reader) = pipe_stdin {
+            cmd.stdin(Stdio::from(reader));
         }
         if capture_stdout {
             cmd.stdout(Stdio::piped());
+        }
+        if capture_stderr {
+            cmd.stderr(Stdio::piped());
         }
 
         let mut stdout_file: Option<File> = None;
@@ -1101,6 +1363,8 @@ impl ShellState {
                     source,
                 })?;
                 cmd.stderr(Stdio::from(clone));
+            } else if capture_stdout {
+                cmd.stderr(Stdio::piped());
             }
         }
         if dup_1_to_2 {
@@ -1146,6 +1410,14 @@ impl ShellState {
         if capture_stdout {
             if let Some(top) = self.stdout_capture_stack.last_mut() {
                 top.extend_from_slice(&output.stdout);
+                if dup_2_to_1 && stdout_file.is_none() {
+                    top.extend_from_slice(&output.stderr);
+                }
+            }
+        }
+        if capture_stderr && !(dup_2_to_1 && capture_stdout && stdout_file.is_none()) {
+            if let Some(top) = self.stderr_capture_stack.last_mut() {
+                top.extend_from_slice(&output.stderr);
             }
         }
         let rc = Self::exit_code_from_status(&output.status);
@@ -1161,19 +1433,22 @@ impl ShellState {
         pipefail: bool,
     ) -> RuntimeResult<i32> {
         let stdin_data = self.stdin_override.take();
+        let has_pipe = self.stdin_pipe.is_some();
         let capture_stdout = !self.stdout_capture_stack.is_empty();
 
-        if stdin_data.is_none() && !capture_stdout {
+        if stdin_data.is_none() && !has_pipe && !capture_stdout {
             let rc = run_pipeline_inherit_status(stages, pipefail)?;
             return Ok(self.set_status(rc));
         }
 
         if stages.is_empty() {
+            self.clear_stdin_state();
             return Ok(self.set_status(0));
         }
 
         if stages.len() == 1 {
             if let Some(rc) = self.try_run_builtin(stages[0].0, stages[0].1, &[], &[])? {
+                self.clear_stdin_state();
                 return Ok(self.set_status(rc));
             }
         }
@@ -1183,7 +1458,7 @@ impl ShellState {
         for (idx, (prog, args)) in stages.iter().enumerate() {
             let is_last = idx + 1 == stages.len();
             if let Some(data) = cur_input.take() {
-                self.stdin_override = Some(data);
+                self.push_stdin_override(data);
             }
             if !is_last || capture_stdout {
                 self.push_stdout_capture();
@@ -1205,6 +1480,7 @@ impl ShellState {
                 }
             }
         }
+        self.clear_stdin_state();
         Ok(self.set_status(final_rc))
     }
 
@@ -1379,8 +1655,12 @@ impl ShellState {
                 }
             }
             _ => {
-                eprint!("{text}");
-                let _ = io::stderr().flush();
+                if let Some(top) = self.stderr_capture_stack.last_mut() {
+                    top.extend_from_slice(text.as_bytes());
+                } else if !text.is_empty() {
+                    eprint!("{text}");
+                    let _ = io::stderr().flush();
+                }
             }
         }
     }
@@ -1420,7 +1700,10 @@ impl ShellState {
                 if let Some(rc) = self.try_run_builtin(inner, &args[1..], env, redirects)? {
                     Ok(Some(rc))
                 } else {
-                    eprintln!("bash: builtin: {inner}: not a shell builtin");
+                    self.emit_builtin_stderr(
+                        &format!("bash: builtin: {inner}: not a shell builtin\n"),
+                        redirects,
+                    );
                     Ok(Some(1))
                 }
             }
@@ -1526,15 +1809,7 @@ impl ShellState {
             }
             "eval" => {
                 let src = args.join(" ");
-                if redirects.is_empty() {
-                    let rc = self.eval_bash_str(&src)?;
-                    return Ok(Some(rc));
-                }
-                self.push_stdout_capture();
-                let res = self.eval_bash_str(&src);
-                let captured = self.pop_stdout_capture_raw();
-                let rc = res?;
-                self.apply_captured_redirects(&captured, redirects)?;
+                let rc = self.eval_bash_str_with_redirects(&src, redirects)?;
                 Ok(Some(rc))
             }
             "source" | "." => {
@@ -1704,6 +1979,11 @@ impl ShellState {
         Ok(0)
     }
 
+    fn is_defined_function(&self, name: &str) -> bool {
+        self.sourced_functions.contains_key(name)
+            || self.registered_functions.iter().any(|f| f == name)
+    }
+
     fn builtin_command(
         &mut self,
         args: &[&str],
@@ -1751,7 +2031,13 @@ impl ShellState {
             let mut all_found = true;
             let mut out = String::new();
             for &name in rest {
-                if is_shell_builtin(name) {
+                if !use_default_path && self.is_defined_function(name) {
+                    if mode_cap_v {
+                        out.push_str(&format!("{name} is a function\n"));
+                    } else {
+                        out.push_str(&format!("{name}\n"));
+                    }
+                } else if is_shell_builtin(name) {
                     if mode_cap_v {
                         out.push_str(&format!("{name} is a shell builtin\n"));
                     } else {
@@ -1830,7 +2116,15 @@ impl ShellState {
         let mut all_found = true;
         let mut out = String::new();
         for &name in &args[idx..] {
-            if !force_path && is_shell_builtin(name) {
+            if !force_path && self.is_defined_function(name) {
+                if path_only {
+                    // `type -p <function>` prints nothing and exits 0 in Bash.
+                } else if type_only {
+                    out.push_str("function\n");
+                } else {
+                    out.push_str(&format!("{name} is a function\n"));
+                }
+            } else if !force_path && is_shell_builtin(name) {
                 if path_only {
                     // `type -p <builtin>` prints nothing and exits 0 in Bash.
                 } else if type_only {
@@ -2190,6 +2484,15 @@ impl ShellState {
             b
         } else if let Some(b) = self.stdin_override.take() {
             b
+        } else if let Some(pipe_arc) = self.stdin_pipe.clone() {
+            use std::io::Read;
+            let mut guard = pipe_arc.lock().map_err(|_| RuntimeError::Io {
+                program: "mapfile".to_owned(),
+                source: io::Error::other("stdin pipe lock poisoned"),
+            })?;
+            let mut b = Vec::new();
+            let _ = guard.read_to_end(&mut b);
+            b
         } else {
             use std::io::Read;
             let mut b = Vec::new();
@@ -2488,6 +2791,41 @@ impl ShellState {
                 self.stdin_override = Some(Vec::new());
                 got_eof = true;
             }
+        } else if let Some(pipe_arc) = self.stdin_pipe.clone() {
+            use std::io::Read;
+            let mut guard = pipe_arc.lock().map_err(|_| RuntimeError::Io {
+                program: "read".to_owned(),
+                source: io::Error::other("stdin pipe lock poisoned"),
+            })?;
+            let mut byte = [0u8; 1];
+            let hit_eof: bool;
+            loop {
+                if let Some(n) = nchars {
+                    if line_bytes.len() >= n {
+                        hit_eof = false;
+                        break;
+                    }
+                }
+                match guard.read(&mut byte) {
+                    Ok(0) => {
+                        hit_eof = true;
+                        break;
+                    }
+                    Ok(_) => {
+                        if nchars.is_none() && byte[0] == delim {
+                            hit_eof = false;
+                            break;
+                        }
+                        line_bytes.push(byte[0]);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        hit_eof = true;
+                        break;
+                    }
+                }
+            }
+            got_eof = hit_eof;
         } else {
             #[cfg(unix)]
             let saved_termios = {
@@ -3516,6 +3854,40 @@ impl ShellState {
         }
 
         let capture_stderr = fd3_to_stdout && fd2_to_fd3;
+        if !capture_stderr && is_shell_builtin(program) {
+            let saved_stdin = self.peek_stdin_state();
+            if fd0_path.is_some() || fd0_bytes.is_some() {
+                self.push_stdin_from_redirects(redirects)?;
+            } else {
+                self.set_stdin_state(saved_stdin.clone());
+            }
+            self.push_stdout_capture();
+            self.push_stdout_capture();
+            self.push_stderr_capture();
+            let res = self.try_run_builtin(program, args, &[], &[]);
+            let stdout_cap = self.pop_stdout_capture_raw();
+            let stderr_cap = self.pop_stderr_capture_raw();
+            if fd0_path.is_some() || fd0_bytes.is_some() {
+                self.set_stdin_state(saved_stdin);
+            }
+            if let Some(rc) = res? {
+                self.set_status(rc);
+                self.apply_captured_stdio_redirects(&stdout_cap, &stderr_cap, redirects)?;
+                return Ok(self.pop_stdout_capture());
+            }
+            let _ = self.pop_stdout_capture_raw();
+        }
+        let mut stdin_override_data = if fd0_path.is_none() && fd0_bytes.is_none() {
+            self.stdin_override.take()
+        } else {
+            None
+        };
+        let pipe_stdin =
+            if fd0_path.is_none() && fd0_bytes.is_none() && stdin_override_data.is_none() {
+                self.clone_stdin_pipe()?
+            } else {
+                None
+            };
         let mut cmd = self.build_command(program);
         cmd.args(args);
 
@@ -3525,8 +3897,10 @@ impl ShellState {
                 source,
             })?;
             cmd.stdin(Stdio::from(file));
-        } else if fd0_bytes.is_some() {
+        } else if fd0_bytes.is_some() || stdin_override_data.is_some() {
             cmd.stdin(Stdio::piped());
+        } else if let Some(reader) = pipe_stdin {
+            cmd.stdin(Stdio::from(reader));
         } else if matches!(program, "dialog" | "whiptail") {
             if let Ok(tty) = File::open("/dev/tty") {
                 cmd.stdin(Stdio::from(tty));
@@ -3577,17 +3951,25 @@ impl ShellState {
             program: program.to_owned(),
             source,
         })?;
-        if let Some(bytes) = fd0_bytes {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(bytes);
-            }
-        }
+        let stdin_payload = fd0_bytes
+            .map(<[u8]>::to_vec)
+            .or_else(|| stdin_override_data.take());
+        let writer_handle = stdin_payload.and_then(|bytes| {
+            child.stdin.take().map(|mut stdin| {
+                std::thread::spawn(move || {
+                    let _ = stdin.write_all(&bytes);
+                })
+            })
+        });
         let output = child
             .wait_with_output()
             .map_err(|source| RuntimeError::Io {
                 program: program.to_owned(),
                 source,
             })?;
+        if let Some(h) = writer_handle {
+            let _ = h.join();
+        }
 
         let rc = Self::exit_code_from_status(&output.status);
         self.set_status(rc);
@@ -3605,6 +3987,23 @@ impl ShellState {
             source,
         })?;
         Ok(trim_trailing_newlines(&text).to_owned())
+    }
+
+    /// Executes a pipeline command substitution, honoring active `stdin_override`.
+    pub fn run_pipeline_subst(&mut self, stages: &[(&str, &[&str])]) -> RuntimeResult<String> {
+        if let Some(data) = self.stdin_override.take() {
+            self.push_stdin_override(data);
+        }
+        if self.stdin_pipe.is_some() {
+            let saved = self.peek_stdin_state();
+            self.push_stdout_capture();
+            let res = self.run_pipeline_inherit_status(stages, false);
+            let out = self.pop_stdout_capture();
+            self.set_stdin_state(saved);
+            let _ = res?;
+            return Ok(out);
+        }
+        run_pipeline_subst(stages)
     }
 }
 
@@ -4068,18 +4467,80 @@ fn trim_trailing_newlines(s: &str) -> &str {
     s.trim_end_matches('\n')
 }
 
+fn find_arith_double_paren_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    let mut depth = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && !in_single && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+        } else if b == b'"' && !in_single {
+            in_double = !in_double;
+        } else if !in_single && !in_double {
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                if depth == 0 && i + 1 < bytes.len() && bytes[i + 1] == b')' {
+                    return Some(i);
+                }
+                depth = depth.saturating_sub(1);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_arith_brace_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    let mut depth = 1usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && !in_single && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+        } else if b == b'"' && !in_single {
+            in_double = !in_double;
+        } else if !in_single && !in_double {
+            if b == b'{' {
+                depth += 1;
+            } else if b == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 struct ArithParser<'a> {
     src: &'a [u8],
     pos: usize,
     shell: &'a mut ShellState,
+    depth: usize,
 }
 
 impl<'a> ArithParser<'a> {
-    fn new(input: &'a str, shell: &'a mut ShellState) -> Self {
+    fn new(input: &'a str, shell: &'a mut ShellState, depth: usize) -> Self {
         Self {
             src: input.as_bytes(),
             pos: 0,
             shell,
+            depth,
         }
     }
 
@@ -4104,23 +4565,42 @@ impl<'a> ArithParser<'a> {
     }
 
     fn read_var_str(&self, name: &str) -> String {
-        if let Some(v) = self.shell.resolve_special_var(name, 0) {
-            return v;
-        }
-        self.shell
-            .vars
-            .get(name)
-            .cloned()
-            .or_else(|| std::env::var(name).ok())
-            .unwrap_or_default()
+        self.shell.read_arith_var_str(name)
     }
 
-    fn read_var_i64(&self, name: &str) -> i64 {
+    fn read_var_i64(&mut self, name: &str) -> i64 {
         let raw = self.read_var_str(name);
-        parse_int_str(&raw)
+        let t = raw.trim();
+        if t.is_empty() {
+            return 0;
+        }
+        if let Ok(n) = t.parse::<i64>() {
+            return n;
+        }
+        if self.depth >= 32 {
+            return 0;
+        }
+        self.shell.eval_arith_inner(t, false, self.depth + 1)
     }
 
     fn eval_arith_param(&mut self, inner: &str) -> String {
+        if let Some(target) = inner.strip_prefix('!') {
+            return self.shell.get_indirect(target.trim()).unwrap_or_default();
+        }
+        if let Some((var_name, def_val)) = inner.split_once(":-") {
+            let cur = self.read_var_str(var_name.trim());
+            if cur.is_empty() {
+                return def_val.to_owned();
+            }
+            return cur;
+        }
+        if let Some((var_name, def_val)) = inner.split_once(":+") {
+            let cur = self.read_var_str(var_name.trim());
+            if cur.is_empty() {
+                return String::new();
+            }
+            return def_val.to_owned();
+        }
         if let Some((var_name, def_val)) = inner.split_once(":=") {
             let cur = self.read_var_str(var_name.trim());
             if cur.is_empty() {
@@ -4182,6 +4662,20 @@ impl<'a> ArithParser<'a> {
             let var_name = &inner[..op_pos];
             let rest = &inner[op_pos..];
             if !var_name.is_empty() {
+                if let Some(def_val) = rest.strip_prefix('-') {
+                    let vn = var_name.trim();
+                    if self.shell.get_var(vn).is_none() && std::env::var(vn).is_err() {
+                        return def_val.to_owned();
+                    }
+                    return self.read_var_str(vn);
+                }
+                if let Some(alt_val) = rest.strip_prefix('+') {
+                    let vn = var_name.trim();
+                    if self.shell.get_var(vn).is_none() && std::env::var(vn).is_err() {
+                        return String::new();
+                    }
+                    return alt_val.to_owned();
+                }
                 if let Some((replace_all, after_slash)) = rest
                     .strip_prefix("//")
                     .map(|r| (true, r))
@@ -5415,6 +5909,18 @@ mod tests {
         assert_eq!(sh.run_command("type", &["-t", "umask"]).unwrap(), 0);
         assert_eq!(sh.pop_stdout_capture(), "builtin");
 
+        sh.sourced_functions
+            .insert("dns_mock_add".to_owned(), vec!["return 0".to_owned()]);
+        sh.push_stdout_capture();
+        assert_eq!(sh.run_command("type", &["-t", "dns_mock_add"]).unwrap(), 0);
+        assert_eq!(sh.pop_stdout_capture(), "function");
+        sh.push_stdout_capture();
+        assert_eq!(
+            sh.run_command("command", &["-v", "dns_mock_add"]).unwrap(),
+            0
+        );
+        assert_eq!(sh.pop_stdout_capture(), "dns_mock_add");
+
         assert_eq!(sh.run_command("let", &["x=42"]).unwrap(), 0);
         assert_eq!(sh.get_var("x"), Some("42"));
         assert_eq!(sh.run_command("let", &["x=0"]).unwrap(), 1);
@@ -5525,5 +6031,111 @@ mod tests {
         assert_eq!(sh.get_var("orig"), Some("updated"));
         assert_eq!(sh.run_command("unset", &["-n", "r"]).unwrap(), 0);
         assert_eq!(sh.get_var("orig"), Some("updated"));
+    }
+
+    #[test]
+    fn eval_arith_indirect_and_nested_vars() {
+        let mut sh = ShellState::default();
+        sh.set_var("_m_opts", "40 + 2");
+        assert_eq!(sh.eval_arith("$_m_opts"), 42);
+        assert_eq!(sh.eval_arith("_m_opts"), 42);
+
+        sh.set_var("a", "10");
+        sh.set_var("x", "a + 5");
+        assert_eq!(sh.eval_arith("$x * 2"), 20);
+        assert_eq!(sh.eval_arith("x * 2"), 30);
+
+        assert_eq!(sh.eval_arith("${unset_v:-10} + 5"), 15);
+        sh.set_var("hex", "ff");
+        assert_eq!(sh.eval_arith("16#${hex}"), 255);
+
+        sh.set_var("cycle", "cycle");
+        assert_eq!(sh.eval_arith("cycle"), 0);
+    }
+
+    #[test]
+    fn eval_with_redirects_captures_stderr_and_stdout() {
+        let mut sh = ShellState::default();
+        sh.set_var("cmd", "__nonexistent_cmd_xyz__");
+        sh.push_stderr_capture();
+        let rc = sh
+            .eval_bash_str_with_redirects(
+                "type \"$cmd\"",
+                &[
+                    RedirectSpec {
+                        fd: 1,
+                        mode: RedirectMode::OutputTruncate("/dev/null"),
+                    },
+                    RedirectSpec {
+                        fd: 2,
+                        mode: RedirectMode::DupOutput { target_fd: 1 },
+                    },
+                ],
+            )
+            .unwrap();
+        let leaked_err = sh.pop_stderr_capture_raw();
+        assert_eq!(rc, 1);
+        assert!(leaked_err.is_empty(), "stderr leaked: {:?}", leaked_err);
+
+        sh.push_stdout_capture();
+        let rc2 = sh
+            .eval_bash_str_with_redirects(
+                "type \"$cmd\"",
+                &[RedirectSpec {
+                    fd: 2,
+                    mode: RedirectMode::DupOutput { target_fd: 1 },
+                }],
+            )
+            .unwrap();
+        let out2 = sh.pop_stdout_capture();
+        assert_eq!(rc2, 1);
+        assert!(out2.contains("not found"), "expected not found in: {out2}");
+    }
+
+    #[test]
+    fn default_ifs_and_command_subst_stdin_override_work() {
+        let mut sh = ShellState::default();
+        assert_eq!(sh.ifs.as_deref(), Some(" \t\n"));
+        assert_eq!(sh.get_var("IFS"), Some(" \t\n"));
+
+        let saved_ifs = sh.get_var_or_env_checked("IFS", "t.sh", 1);
+        assert_eq!(saved_ifs, " \t\n");
+        sh.set_var("IFS", " ");
+        assert_eq!(sh.ifs.as_deref(), Some(" "));
+        sh.set_var("IFS", saved_ifs);
+        assert_eq!(sh.ifs.as_deref(), Some(" \t\n"));
+        assert_eq!(
+            split_words("curl --silent --user-agent", sh.ifs.as_deref()),
+            vec!["curl", "--silent", "--user-agent"]
+        );
+
+        // Non-reading command subst (like `xxd --help`) must NOT drain the stage's pipe FD.
+        sh.push_stdin_override(b"hello\\/world\n".to_vec());
+        let noop = sh.command_subst_with_redirects("true", &[], &[]).unwrap();
+        assert_eq!(noop, "");
+        let decoded = sh
+            .command_subst_with_redirects("sed", &["s#\\\\/#/#g"], &[])
+            .unwrap();
+        assert_eq!(decoded, "hello/world");
+
+        sh.push_stdin_override(b"abc\n".to_vec());
+        let pipe_out = sh.run_pipeline_subst(&[("tr", &["a-z", "A-Z"])]).unwrap();
+        assert_eq!(pipe_out, "ABC");
+
+        let out_file = std::env::temp_dir().join(format!(
+            "bash2rust_sourced_redir_{}.txt",
+            std::process::id()
+        ));
+        sh.set_var("OUT_F", out_file.to_str().unwrap());
+        sh.set_var("VAL", "txt_ok");
+        sh.push_stdout_capture();
+        let rc_eval = sh
+            .eval_bash_str("printf \"%s\" \"$VAL\" > \"$OUT_F\"")
+            .unwrap();
+        let eval_stdout = sh.pop_stdout_capture();
+        assert_eq!(rc_eval, 0);
+        assert_eq!(eval_stdout, "");
+        assert_eq!(fs::read_to_string(&out_file).unwrap(), "txt_ok");
+        let _ = fs::remove_file(&out_file);
     }
 }

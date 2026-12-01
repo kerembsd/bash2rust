@@ -16,7 +16,7 @@
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue.svg" alt="License" /></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-stable-orange.svg" alt="Rust" /></a>
   <br />
-  <a href="docs/COMPATIBILITY_REPORT.md"><img src="https://img.shields.io/badge/bash%205.3%20corpus-54%2F54%20(100%25)-brightgreen.svg" alt="Bash 5.3 Corpus" /></a>
+  <a href="docs/COMPATIBILITY_REPORT.md"><img src="https://img.shields.io/badge/bash%205.3%20corpus-56%2F56%20(100%25)-brightgreen.svg" alt="Bash 5.3 Corpus" /></a>
   <a href="#verified-real-world-ports--benchmarks"><img src="https://img.shields.io/badge/pure--bash--bible-76%2F76%20compiled-brightgreen.svg" alt="pure-bash-bible" /></a>
   <a href="#6-under-the-hood-workspace-architecture"><img src="https://img.shields.io/badge/runtime-sync%20(zero%20tokio)-informational.svg" alt="Synchronous Runtime" /></a>
   <a href="#supported-modes"><img src="https://img.shields.io/badge/standalone%20deps-libc%20%7C%20regex%20%7C%20thiserror-lightgrey.svg" alt="Standalone Dependencies" /></a>
@@ -55,7 +55,7 @@
 | [kerembsd/neofetch-rs](https://github.com/kerembsd/neofetch-rs) | `11,592` lines of Bash | `3.8x–4.1x` faster on `--version` / `--help`; `1.28x–1.40x` faster on `--stdout --config none`; `--off --stdout` parity verified | [![CI](https://github.com/kerembsd/neofetch-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/kerembsd/neofetch-rs/actions/workflows/ci.yml) |
 | [kerembsd/archinstall-tui-rs](https://github.com/kerembsd/archinstall-tui-rs) | `3,815` lines of Bash (`kerembsd/archinstall_tui`) | Full interactive TUI transpiled and verified end-to-end on an Arch Linux live-ISO VM | [![CI](https://github.com/kerembsd/archinstall-tui-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/kerembsd/archinstall-tui-rs/actions/workflows/ci.yml) |
 | [dylanaraps/pure-bash-bible](https://github.com/dylanaraps/pure-bash-bible) | `76` Bash snippets | `76/76` compiled; `73/76` exact output match on macOS Bash 5.3 (3 documented macOS `/dev/fd` & `compat44` edge diffs) | `76/76 compiled` |
-| Workspace Corpus (`tests/compatibility/`) | `54` differential scripts | **54/54 (100.0%)** parity with GNU Bash 5.3 (`0` compile failures, `0` semantic mismatches); see [COMPATIBILITY_REPORT.md](docs/COMPATIBILITY_REPORT.md) | [![Bash 5.3 Corpus](https://img.shields.io/badge/bash%205.3%20corpus-54%2F54%20(100%25)-brightgreen.svg)](docs/COMPATIBILITY_REPORT.md) |
+| Workspace Corpus (`tests/compatibility/`) | `56` differential scripts | **56/56 (100.0%)** parity with GNU Bash 5.3 (`0` compile failures, `0` semantic mismatches); see [COMPATIBILITY_REPORT.md](docs/COMPATIBILITY_REPORT.md) | [![Bash 5.3 Corpus](https://img.shields.io/badge/bash%205.3%20corpus-56%2F56%20(100%25)-brightgreen.svg)](docs/COMPATIBILITY_REPORT.md) |
 
 ---
 
@@ -64,7 +64,7 @@
 | # | Platform | Target / Shell | Coverage | Status |
 | :---: | :--- | :--- | :--- | :--- |
 | 1 | Ubuntu Linux (`x86_64`) | `x86_64-unknown-linux-gnu` / GNU Bash | Workspace build, `rustfmt`, `clippy -D warnings`, unit & differential tests, release binary | [![CI](https://github.com/kerembsd/bash2rust/actions/workflows/ci.yml/badge.svg)](https://github.com/kerembsd/bash2rust/actions/workflows/ci.yml) [![Release](https://github.com/kerembsd/bash2rust/actions/workflows/release.yml/badge.svg)](https://github.com/kerembsd/bash2rust/actions/workflows/release.yml) |
-| 2 | macOS (`aarch64`) | `aarch64-apple-darwin` / GNU Bash 5.3 & Bash 3.2 | Full `54/54` Bash 5.3 corpus parity, `neofetch-rs` benchmarks, `pure-bash-bible`, release binary | [![Release](https://github.com/kerembsd/bash2rust/actions/workflows/release.yml/badge.svg)](https://github.com/kerembsd/bash2rust/actions/workflows/release.yml) |
+| 2 | macOS (`aarch64`) | `aarch64-apple-darwin` / GNU Bash 5.3 & Bash 3.2 | Full `56/56` Bash 5.3 corpus parity, `neofetch-rs` benchmarks, `pure-bash-bible`, release binary | [![Release](https://github.com/kerembsd/bash2rust/actions/workflows/release.yml/badge.svg)](https://github.com/kerembsd/bash2rust/actions/workflows/release.yml) |
 | 3 | Arch Linux VM (`x86_64`) | Arch Linux live-ISO / GNU Bash 5.x | End-to-end interactive TUI verification for `kerembsd/archinstall-tui-rs` | Verified |
 
 ---
@@ -151,7 +151,7 @@ Run all workspace unit, parser, codegen, and differential `bash` vs. `rustc` com
 
 ```bash
 cargo test --workspace
-# Run only the 54-script differential compatibility suite:
+# Run only the 56-script differential compatibility suite:
 cargo test --test bash_semantics_test
 ```
 
@@ -174,7 +174,7 @@ The workspace is organized into eight crates:
 
 - `crates/` — Compiler, runtime, verification, AI fallback, and CLI workspace crates
 - `tests/fixtures/` — Unit-level Bash fixtures for parser and codegen tests
-- `tests/compatibility/` — 54 differential compatibility scripts (`bash` vs. `bash2rust`)
+- `tests/compatibility/` — 56 differential compatibility scripts (`bash` vs. `bash2rust`)
 - `docs/` — Compatibility report (`docs/COMPATIBILITY_REPORT.md`) and README assets
 
 ---
@@ -192,7 +192,7 @@ The workspace is organized into eight crates:
 | I/O, Pipelines & Subshells | Multi-stage pipelines, `>`, `>>`, `<`, `2>&1`, bare `>file`, `$(<file)`, heredocs (`<<`, `<<-`), `<<<`, `<(...)`, `<> <(...)`, `printf` (`-v`, `%(fmt)T`), `read` (`-t`, `-d`), subshell `( ... )` cwd isolation |
 | Signals, Tests & Diagnostics | `trap` (`EXIT`, `INT`, `TERM`, `ERR`, `trap - ...`), `[ ... ]`, `[[ ... ]]` with `=~` regex matching (`BASH_REMATCH`), `miette` source-span diagnostics |
 
-On the 54-script differential corpus (`tests/compatibility/`), deterministic mode achieves **54/54 (100.0%)** parity with GNU Bash 5.3 (**0** compile failures, **0** semantic mismatches, and **0** unsupported constructs; scripts with `# requires-bash: 4.0`/`4.2`/`4.3` are automatically gated when running on older host shells such as macOS Bash 3.2). See [docs/COMPATIBILITY_REPORT.md](docs/COMPATIBILITY_REPORT.md) for the full per-script breakdown.
+On the 56-script differential corpus (`tests/compatibility/`), deterministic mode achieves **56/56 (100.0%)** parity with GNU Bash 5.3 (**0** compile failures, **0** semantic mismatches, and **0** unsupported constructs; scripts with `# requires-bash: 4.0`/`4.2`/`4.3` are automatically gated when running on older host shells such as macOS Bash 3.2). See [docs/COMPATIBILITY_REPORT.md](docs/COMPATIBILITY_REPORT.md) for the full per-script breakdown.
 
 ---
 

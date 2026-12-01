@@ -36,6 +36,7 @@ struct Scope {
     in_function: bool,
     in_source: bool,
     unguarded: bool,
+    return_is_bool: bool,
     source_name: String,
     functions: HashMap<String, syn::Ident>,
 }
@@ -52,6 +53,7 @@ impl Scope {
             in_function,
             in_source: false,
             unguarded: false,
+            return_is_bool: false,
             source_name: source_name.to_owned(),
             functions: HashMap::new(),
         }
@@ -64,6 +66,7 @@ impl Scope {
             in_function,
             in_source: false,
             unguarded: false,
+            return_is_bool: false,
             source_name: ctx.source_name.clone(),
             functions: ctx.functions.clone(),
         }
@@ -111,6 +114,9 @@ struct CodegenCtx {
     fn_def_idents: HashMap<(String, Option<bash2rust_ir::SourceSpan>), syn::Ident>,
     all_functions: Vec<(syn::Ident, FunctionDef)>,
     source_name: String,
+    allow_outline: bool,
+    outline_counter: std::cell::Cell<usize>,
+    outlined_fns: std::cell::RefCell<Vec<TokenStream>>,
 }
 
 impl CodegenCtx {
@@ -121,6 +127,22 @@ impl CodegenCtx {
             fn_def_idents: HashMap::new(),
             all_functions: Vec::new(),
             source_name: String::from("<inline>"),
+            allow_outline: false,
+            outline_counter: std::cell::Cell::new(0),
+            outlined_fns: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    fn subshell_from_scope(scope: &Scope) -> Self {
+        Self {
+            functions: scope.functions.clone(),
+            redefined_functions: HashSet::new(),
+            fn_def_idents: HashMap::new(),
+            all_functions: Vec::new(),
+            source_name: scope.source_name.clone(),
+            allow_outline: false,
+            outline_counter: std::cell::Cell::new(0),
+            outlined_fns: std::cell::RefCell::new(Vec::new()),
         }
     }
 
@@ -144,6 +166,9 @@ impl CodegenCtx {
             fn_def_idents,
             all_functions,
             source_name: program.source.clone(),
+            allow_outline: true,
+            outline_counter: std::cell::Cell::new(0),
+            outlined_fns: std::cell::RefCell::new(Vec::new()),
         }
     }
 }
@@ -457,6 +482,7 @@ pub fn emit_program_tokens(program: &IrProgram) -> Result<TokenStream, CodegenEr
     for (fn_ident, func) in &ctx.all_functions {
         fn_items.push(emit_function_def(&ctx, fn_ident, func));
     }
+    let outlined_items = ctx.outlined_fns.borrow().clone();
     let mut main_stmts = Vec::new();
     let mut main_scope = Scope::from_ctx(&ctx, false);
 
@@ -477,6 +503,8 @@ pub fn emit_program_tokens(program: &IrProgram) -> Result<TokenStream, CodegenEr
             let ident = main_scope.declare(&name, ty);
             if is_array {
                 hoisted_main.push(quote! { let mut #ident: Vec<String> = Vec::new(); });
+            } else if name == "IFS" {
+                hoisted_main.push(quote! { let mut #ident = String::from(" \t\n"); });
             } else {
                 hoisted_main.push(quote! { let mut #ident = String::new(); });
             }
@@ -516,6 +544,7 @@ pub fn emit_program_tokens(program: &IrProgram) -> Result<TokenStream, CodegenEr
     let fn_names: Vec<&String> = ctx.functions.keys().collect();
     Ok(quote! {
         #(#fn_items)*
+        #(#outlined_items)*
 
         #[allow(dead_code)]
         fn __dispatch_dynamic_fn(
@@ -644,9 +673,12 @@ fn emit_stmt(ctx: &CodegenCtx, scope: &mut Scope, stmt: &Stmt) -> TokenStream {
                     }
                 }
                 let saved_in_source = scope.in_source;
+                let saved_ret_bool = scope.return_is_bool;
                 scope.in_source = true;
+                scope.return_is_bool = false;
                 let inner = emit_block_with(ctx, scope, inc_block);
                 scope.in_source = saved_in_source;
+                scope.return_is_bool = saved_ret_bool;
                 let errexit_stmt = if scope.unguarded {
                     quote! {}
                 } else {
@@ -711,6 +743,7 @@ fn emit_stmt(ctx: &CodegenCtx, scope: &mut Scope, stmt: &Stmt) -> TokenStream {
         Stmt::Block(block) => {
             if block.is_subshell {
                 let mut sub_scope = scope.clone();
+                sub_scope.return_is_bool = false;
                 let inner = emit_block_with(ctx, &mut sub_scope, block);
                 let shadows: Vec<TokenStream> = scope
                     .vars
@@ -740,8 +773,8 @@ fn emit_stmt(ctx: &CodegenCtx, scope: &mut Scope, stmt: &Stmt) -> TokenStream {
                 });
                 let (save_stdin, restore_stdin) = if has_stdin_redir {
                     (
-                        quote! { let __saved_stdin = __shell.take_stdin_override(); },
-                        quote! { __shell.set_stdin_override(__saved_stdin); },
+                        quote! { let __saved_stdin = __shell.take_stdin_state(); },
+                        quote! { __shell.set_stdin_state(__saved_stdin); },
                     )
                 } else {
                     (quote! {}, quote! {})
@@ -848,16 +881,21 @@ fn emit_stmt(ctx: &CodegenCtx, scope: &mut Scope, stmt: &Stmt) -> TokenStream {
 }
 
 fn emit_return_stmt(scope: &Scope, code: Option<&Word>) -> TokenStream {
+    let ret_val = if scope.return_is_bool {
+        quote! { true }
+    } else {
+        quote! { () }
+    };
     if scope.in_function || scope.in_source {
         match code {
-            None => quote! { return Ok(()); },
+            None => quote! { return Ok(#ret_val); },
             Some(w) => {
                 let s = emit_word_string_expr(scope, w);
                 quote! {
                     {
                         let __rc = (#s).trim().parse::<i32>().unwrap_or(0);
                         __shell.set_status(__rc);
-                        return Ok(());
+                        return Ok(#ret_val);
                     }
                 }
             }
@@ -876,6 +914,238 @@ fn emit_return_stmt(scope: &Scope, code: Option<&Word>) -> TokenStream {
             }
         }
     }
+}
+
+fn stmt_cost(stmt: &Stmt) -> usize {
+    match stmt {
+        Stmt::If(i) => {
+            1 + block_cost(&i.condition)
+                + block_cost(&i.then_branch)
+                + i.elif_branches
+                    .iter()
+                    .map(|b| block_cost(&b.condition) + block_cost(&b.body))
+                    .sum::<usize>()
+                + i.else_branch.as_ref().map_or(0, block_cost)
+        }
+        Stmt::Case(c) => 1 + c.items.iter().map(|it| block_cost(&it.body)).sum::<usize>(),
+        Stmt::For(f) => 1 + block_cost(&f.body),
+        Stmt::ArithFor(f) => 1 + block_cost(&f.body),
+        Stmt::Loop(l) => 1 + block_cost(&l.condition) + block_cost(&l.body),
+        Stmt::Block(b) => 1 + block_cost(b),
+        Stmt::AndOr(ao) => {
+            1 + stmt_cost(&ao.first) + ao.rest.iter().map(|r| stmt_cost(&r.rhs)).sum::<usize>()
+        }
+        Stmt::Pipeline(p) => 1 + p.commands.iter().map(stmt_cost).sum::<usize>(),
+        _ => 1,
+    }
+}
+
+fn block_cost(block: &Block) -> usize {
+    block.statements.iter().map(stmt_cost).sum()
+}
+
+fn stmt_has_uncontained_jump_or_pos_mut(stmt: &Stmt, loop_depth: usize) -> bool {
+    match stmt {
+        Stmt::Command(cmd) => {
+            if let Some(name) = &cmd.name {
+                if matches!(name.raw.as_str(), "shift" | "set" | "source" | ".") {
+                    return true;
+                }
+                if loop_depth == 0 && matches!(name.raw.as_str(), "break" | "continue") {
+                    return true;
+                }
+            }
+            false
+        }
+        Stmt::Source { .. } => true,
+        Stmt::If(i) => {
+            i.condition
+                .statements
+                .iter()
+                .any(|s| stmt_has_uncontained_jump_or_pos_mut(s, loop_depth))
+                || i.then_branch
+                    .statements
+                    .iter()
+                    .any(|s| stmt_has_uncontained_jump_or_pos_mut(s, loop_depth))
+                || i.elif_branches.iter().any(|b| {
+                    b.condition
+                        .statements
+                        .iter()
+                        .any(|s| stmt_has_uncontained_jump_or_pos_mut(s, loop_depth))
+                        || b.body
+                            .statements
+                            .iter()
+                            .any(|s| stmt_has_uncontained_jump_or_pos_mut(s, loop_depth))
+                })
+                || i.else_branch.as_ref().is_some_and(|e| {
+                    e.statements
+                        .iter()
+                        .any(|s| stmt_has_uncontained_jump_or_pos_mut(s, loop_depth))
+                })
+        }
+        Stmt::Case(c) => c.items.iter().any(|it| {
+            it.body
+                .statements
+                .iter()
+                .any(|s| stmt_has_uncontained_jump_or_pos_mut(s, loop_depth))
+        }),
+        Stmt::For(f) => f
+            .body
+            .statements
+            .iter()
+            .any(|s| stmt_has_uncontained_jump_or_pos_mut(s, loop_depth + 1)),
+        Stmt::ArithFor(f) => f
+            .body
+            .statements
+            .iter()
+            .any(|s| stmt_has_uncontained_jump_or_pos_mut(s, loop_depth + 1)),
+        Stmt::Loop(l) => {
+            l.condition
+                .statements
+                .iter()
+                .any(|s| stmt_has_uncontained_jump_or_pos_mut(s, loop_depth + 1))
+                || l.body
+                    .statements
+                    .iter()
+                    .any(|s| stmt_has_uncontained_jump_or_pos_mut(s, loop_depth + 1))
+        }
+        Stmt::Block(b) => b
+            .statements
+            .iter()
+            .any(|s| stmt_has_uncontained_jump_or_pos_mut(s, loop_depth)),
+        Stmt::AndOr(ao) => {
+            stmt_has_uncontained_jump_or_pos_mut(&ao.first, loop_depth)
+                || ao
+                    .rest
+                    .iter()
+                    .any(|r| stmt_has_uncontained_jump_or_pos_mut(&r.rhs, loop_depth))
+        }
+        Stmt::Pipeline(p) => p
+            .commands
+            .iter()
+            .any(|c| stmt_has_uncontained_jump_or_pos_mut(c, loop_depth)),
+        _ => false,
+    }
+}
+
+fn outline_call_tokens(ctx: &CodegenCtx, scope: &Scope, helper_body: TokenStream) -> TokenStream {
+    let id = ctx.outline_counter.get();
+    ctx.outline_counter.set(id + 1);
+    let helper_ident = format_ident!("__bash2rust_outline_{id}");
+    ctx.outlined_fns.borrow_mut().push(quote! {
+        fn #helper_ident(
+            __shell: &mut bash2rust_runtime::ShellState,
+            args: &[&str],
+        ) -> Result<bool, Box<dyn std::error::Error>> {
+            let _ = &args;
+            #helper_body
+            Ok(false)
+        }
+    });
+    let args_arg = if scope.return_is_bool {
+        quote! { args }
+    } else {
+        quote! { &args }
+    };
+    let ret_val = if scope.return_is_bool {
+        quote! { true }
+    } else {
+        quote! { () }
+    };
+    quote! {
+        if #helper_ident(__shell, #args_arg)? {
+            return Ok(#ret_val);
+        }
+    }
+}
+
+fn maybe_outline_block(
+    ctx: &CodegenCtx,
+    scope: &Scope,
+    block: &Block,
+    threshold: usize,
+) -> Option<TokenStream> {
+    if !ctx.allow_outline
+        || !scope.in_function
+        || scope.in_source
+        || scope.unguarded
+        || !scope.vars.is_empty()
+        || block_cost(block) < threshold
+        || block
+            .statements
+            .iter()
+            .any(|s| stmt_has_uncontained_jump_or_pos_mut(s, 0))
+    {
+        return None;
+    }
+    let mut sub_scope = scope.clone();
+    sub_scope.return_is_bool = true;
+    let helper_body = if block_cost(block) >= 80 {
+        emit_block_or_chunked(ctx, &mut sub_scope, block)
+    } else {
+        emit_block_with(ctx, &mut sub_scope, block)
+    };
+    Some(outline_call_tokens(ctx, scope, helper_body))
+}
+
+fn emit_block_or_chunked(ctx: &CodegenCtx, scope: &mut Scope, block: &Block) -> TokenStream {
+    if !ctx.allow_outline
+        || !scope.in_function
+        || scope.in_source
+        || scope.unguarded
+        || !scope.vars.is_empty()
+        || block_cost(block) < 80
+    {
+        return emit_block_with(ctx, scope, block);
+    }
+
+    let mut out = Vec::new();
+    let mut chunk: Vec<&Stmt> = Vec::new();
+    let mut chunk_cost = 0usize;
+
+    let flush_chunk = |out: &mut Vec<TokenStream>,
+                       chunk: &mut Vec<&Stmt>,
+                       chunk_cost: &mut usize,
+                       scope: &mut Scope| {
+        if chunk.is_empty() {
+            return;
+        }
+        if *chunk_cost >= 40 {
+            let mut sub_scope = scope.clone();
+            sub_scope.return_is_bool = true;
+            let stmts: Vec<TokenStream> = chunk
+                .iter()
+                .map(|s| emit_stmt(ctx, &mut sub_scope, s))
+                .collect();
+            let body = quote! { #(#stmts)* };
+            out.push(outline_call_tokens(ctx, scope, body));
+        } else {
+            for s in chunk.iter() {
+                out.push(emit_stmt(ctx, scope, s));
+            }
+        }
+        chunk.clear();
+        *chunk_cost = 0;
+    };
+
+    for s in &block.statements {
+        let sc = stmt_cost(s);
+        let is_big_branching = matches!(s, Stmt::If(_) | Stmt::Case(_)) && sc >= 80;
+        let cant_outline = stmt_has_uncontained_jump_or_pos_mut(s, 0);
+        if is_big_branching || cant_outline {
+            flush_chunk(&mut out, &mut chunk, &mut chunk_cost, scope);
+            out.push(emit_stmt(ctx, scope, s));
+            continue;
+        }
+        chunk.push(s);
+        chunk_cost += sc;
+        if chunk_cost >= 45 {
+            flush_chunk(&mut out, &mut chunk, &mut chunk_cost, scope);
+        }
+    }
+    flush_chunk(&mut out, &mut chunk, &mut chunk_cost, scope);
+
+    quote! { #(#out)* }
 }
 
 fn emit_function_def(ctx: &CodegenCtx, fn_ident: &syn::Ident, func: &FunctionDef) -> TokenStream {
@@ -902,7 +1172,7 @@ fn emit_function_def(ctx: &CodegenCtx, fn_ident: &syn::Ident, func: &FunctionDef
             }
         }
     }
-    let body = emit_block_with(ctx, &mut fn_scope, &func.body);
+    let body = emit_block_or_chunked(ctx, &mut fn_scope, &func.body);
 
     let fn_name_lit = func.name.clone();
     quote! {
@@ -1333,16 +1603,22 @@ fn emit_if_stmt_with(ctx: &CodegenCtx, scope: &mut Scope, if_stmt: &IfStmt) -> T
     }
 
     let cond = emit_condition_expr(ctx, scope, &if_stmt.condition);
-    let mut then_scope = scope.clone();
-    let then_body = emit_block_with(ctx, &mut then_scope, &if_stmt.then_branch);
+    let then_body =
+        maybe_outline_block(ctx, scope, &if_stmt.then_branch, 40).unwrap_or_else(|| {
+            let mut then_scope = scope.clone();
+            emit_block_with(ctx, &mut then_scope, &if_stmt.then_branch)
+        });
 
     let elif_tokens: Vec<TokenStream> = if_stmt
         .elif_branches
         .iter()
         .map(|branch| {
             let elif_cond = emit_condition_expr(ctx, scope, &branch.condition);
-            let mut elif_scope = scope.clone();
-            let elif_body = emit_block_with(ctx, &mut elif_scope, &branch.body);
+            let elif_body =
+                maybe_outline_block(ctx, scope, &branch.body, 40).unwrap_or_else(|| {
+                    let mut elif_scope = scope.clone();
+                    emit_block_with(ctx, &mut elif_scope, &branch.body)
+                });
             quote! {
                 else if #elif_cond {
                     #elif_body
@@ -1352,8 +1628,10 @@ fn emit_if_stmt_with(ctx: &CodegenCtx, scope: &mut Scope, if_stmt: &IfStmt) -> T
         .collect();
 
     let else_tokens = if let Some(else_block) = &if_stmt.else_branch {
-        let mut else_scope = scope.clone();
-        let else_body = emit_block_with(ctx, &mut else_scope, else_block);
+        let else_body = maybe_outline_block(ctx, scope, else_block, 40).unwrap_or_else(|| {
+            let mut else_scope = scope.clone();
+            emit_block_with(ctx, &mut else_scope, else_block)
+        });
         quote! {
             else {
                 #else_body
@@ -1411,8 +1689,10 @@ fn emit_case_stmt_with(ctx: &CodegenCtx, scope: &mut Scope, case_stmt: &CaseStmt
     let val_expr = emit_word_string_expr(scope, &case_stmt.value);
     let mut branches = Vec::new();
     for (idx, item) in case_stmt.items.iter().enumerate() {
-        let mut branch_scope = scope.clone();
-        let body = emit_block_with(ctx, &mut branch_scope, &item.body);
+        let body = maybe_outline_block(ctx, scope, &item.body, 40).unwrap_or_else(|| {
+            let mut branch_scope = scope.clone();
+            emit_block_with(ctx, &mut branch_scope, &item.body)
+        });
         let is_wildcard = item.patterns.iter().any(|p| p.raw == "*" && !p.has_quotes);
 
         if is_wildcard {
@@ -1603,7 +1883,10 @@ fn emit_for_stmt_with(ctx: &CodegenCtx, scope: &mut Scope, for_stmt: &ForStmt) -
     let body = emit_block_with(ctx, &mut body_scope, &for_stmt.body);
 
     let (iter_ident, own_binding) = if for_stmt.values.is_some() && var_mutated_in_body {
-        let raw_ident = format_ident!("__for_item_{}", var_ident);
+        let var_str = var_ident.to_string();
+        let trimmed = var_str.trim_start_matches('_');
+        let suffix = if trimmed.is_empty() { "v" } else { trimmed };
+        let raw_ident = format_ident!("__for_item_{suffix}");
         (
             raw_ident.clone(),
             quote! { let mut #var_ident = String::from(#raw_ident); },
@@ -1748,9 +2031,9 @@ fn emit_loop_stmt_with(ctx: &CodegenCtx, scope: &mut Scope, loop_stmt: &LoopStmt
             emit_redirect_specs_with_bindings(scope, &loop_stmt.redirects);
         let guarded_cond = quote! {
             {
-                __shell.set_stdin_override(__loop_stdin.take());
+                __shell.set_stdin_state(__loop_stdin.take().unwrap_or_default());
                 let __c = #cond;
-                __loop_stdin = __shell.take_stdin_override();
+                __loop_stdin = Some(__shell.take_stdin_state());
                 __c
             }
         };
@@ -1779,10 +2062,11 @@ fn emit_loop_stmt_with(ctx: &CodegenCtx, scope: &mut Scope, loop_stmt: &LoopStmt
         quote! {
             {
                 #(#redir_bindings)*
+                let __outer_stdin = __shell.take_stdin_state();
                 __shell.push_stdin_from_redirects(&[#(#redir_specs),*])?;
-                let mut __loop_stdin = __shell.take_stdin_override();
+                let mut __loop_stdin = Some(__shell.take_stdin_state());
                 #guarded_loop
-                __shell.set_stdin_override(None);
+                __shell.set_stdin_state(__outer_stdin);
             }
         }
     }
@@ -2007,11 +2291,7 @@ fn emit_command_call(ctx: &CodegenCtx, scope: &mut Scope, cmd: &CommandCall) -> 
                 let __eval_src = (#args_slice).join(" ");
                 #(#pre_sync)*
                 #(#redir_bindings)*
-                __shell.push_stdout_capture();
-                let __eval_res = __shell.eval_bash_str(&__eval_src);
-                let __eval_captured = __shell.pop_stdout_capture_raw();
-                let _ = __eval_res?;
-                __shell.apply_captured_redirects(&__eval_captured, &[#(#redir_specs),*])?;
+                let _ = __shell.eval_bash_str_with_redirects(&__eval_src, &[#(#redir_specs),*])?;
                 #(#post_sync)*
                 #errexit_stmt
             }
@@ -2041,7 +2321,7 @@ fn emit_command_call(ctx: &CodegenCtx, scope: &mut Scope, cmd: &CommandCall) -> 
                 continue;
             }
             if var_name == "IFS" {
-                unset_stmts.push(quote! { __shell.ifs = None; });
+                unset_stmts.push(quote! { __shell.unset_var("IFS"); });
             } else if let Some(binding) = scope.get(&var_name) {
                 let ident = binding.ident.clone();
                 match binding.ty {
@@ -2149,28 +2429,8 @@ fn emit_command_call(ctx: &CodegenCtx, scope: &mut Scope, cmd: &CommandCall) -> 
         }
     }
 
-    let (prog_setup, prog_ref, args_setup, args_slice) = if is_quoted_all_args(effective_name) {
-        let (extra_setup, _) = emit_command_args_setup(scope, effective_args);
-        (
-            quote! { let __prog = args.first().copied().unwrap_or("").to_owned(); },
-            quote! { &__prog },
-            quote! {
-                #extra_setup
-                let mut __full_args: Vec<String> = args.iter().skip(1).map(|s| (*s).to_owned()).collect();
-                __full_args.extend(__args);
-                let __full_arg_refs: Vec<&str> = __full_args.iter().map(String::as_str).collect();
-            },
-            quote! { &__full_arg_refs },
-        )
-    } else {
-        let prog_string = emit_word_string_expr(scope, effective_name);
-        (
-            quote! { let __prog = #prog_string; },
-            quote! { &__prog },
-            args_setup,
-            args_slice,
-        )
-    };
+    let (prog_setup, prog_ref, args_setup, args_slice, can_be_empty_noop) =
+        emit_cmd_prog_and_args_setup(scope, effective_name, effective_args);
 
     let is_dynamic_cmd = is_quoted_all_args(effective_name)
         || word_has_dynamic_parts(effective_name)
@@ -2217,11 +2477,22 @@ fn emit_command_call(ctx: &CodegenCtx, scope: &mut Scope, cmd: &CommandCall) -> 
         } else {
             quote! { let _ = __shell.run_command(#prog_ref, #args_slice)?; }
         };
+        let guarded_dispatch = if can_be_empty_noop {
+            quote! {
+                if #prog_ref.is_empty() {
+                    __shell.set_status(0);
+                } else {
+                    #dyn_dispatch
+                }
+            }
+        } else {
+            dyn_dispatch
+        };
         quote! {
             {
                 #prog_setup
                 #args_setup
-                #dyn_dispatch
+                #guarded_dispatch
                 #printf_v_sync
                 #errexit_stmt
             }
@@ -2229,17 +2500,33 @@ fn emit_command_call(ctx: &CodegenCtx, scope: &mut Scope, cmd: &CommandCall) -> 
     } else {
         let (redir_bindings, redir_specs) =
             emit_redirect_specs_with_bindings(scope, &cmd.redirects);
+        let run_redir = quote! {
+            let _ = __shell.run_command_with_redirects(
+                #prog_ref,
+                #args_slice,
+                &[],
+                &[#(#redir_specs),*],
+            )?;
+        };
+        let guarded_redir = if can_be_empty_noop {
+            let (_, redir_specs_empty) = emit_redirect_specs_with_bindings(scope, &cmd.redirects);
+            quote! {
+                if #prog_ref.is_empty() {
+                    __shell.apply_captured_redirects(&[], &[#(#redir_specs_empty),*])?;
+                    __shell.set_status(0);
+                } else {
+                    #run_redir
+                }
+            }
+        } else {
+            run_redir
+        };
         quote! {
             {
                 #prog_setup
                 #args_setup
                 #(#redir_bindings)*
-                let _ = __shell.run_command_with_redirects(
-                    #prog_ref,
-                    #args_slice,
-                    &[],
-                    &[#(#redir_specs),*],
-                )?;
+                #guarded_redir
                 #printf_v_sync
                 #errexit_stmt
             }
@@ -2460,29 +2747,8 @@ fn emit_bool_stmt(ctx: &CodegenCtx, scope: &mut Scope, stmt: &Stmt) -> TokenStre
                     }
                 }
 
-                let (prog_setup, prog_ref, args_setup, args_slice) = if is_quoted_all_args(
-                    effective_name,
-                ) {
-                    (
-                        quote! { let __prog = args.first().copied().unwrap_or("").to_owned(); },
-                        quote! { &__prog },
-                        quote! {
-                            #args_setup
-                            let mut __full_args: Vec<String> = args.iter().skip(1).map(|s| (*s).to_owned()).collect();
-                            __full_args.extend(__args);
-                            let __full_arg_refs: Vec<&str> = __full_args.iter().map(String::as_str).collect();
-                        },
-                        quote! { &__full_arg_refs },
-                    )
-                } else {
-                    let prog = emit_word_string_expr(scope, effective_name);
-                    (
-                        quote! { let __prog = #prog; },
-                        quote! { &__prog },
-                        args_setup,
-                        args_slice,
-                    )
-                };
+                let (prog_setup, prog_ref, args_setup, args_slice, can_be_empty_noop) =
+                    emit_cmd_prog_and_args_setup(scope, effective_name, effective_args);
 
                 let env_stmts: Vec<TokenStream> = cmd
                     .env_assignments
@@ -2500,16 +2766,69 @@ fn emit_bool_stmt(ctx: &CodegenCtx, scope: &mut Scope, stmt: &Stmt) -> TokenStre
                 let post_sync = emit_post_call_sync(scope);
 
                 let inner_bool = if cmd.redirects.is_empty() {
-                    if is_dynamic_cmd && !bypass_fns {
+                    let core_bool = if is_dynamic_cmd && !bypass_fns {
+                        quote! {
+                            if let Some(__rc) = __dispatch_dynamic_fn(#shell_arg, #prog_ref, #args_slice)? {
+                                #post_sync
+                                __rc == 0
+                            } else {
+                                __shell.run_command(#prog_ref, #args_slice).is_ok_and(|__rc| __rc == 0)
+                            }
+                        }
+                    } else {
+                        quote! {
+                            __shell.run_command(#prog_ref, #args_slice).is_ok_and(|__rc| __rc == 0)
+                        }
+                    };
+                    if can_be_empty_noop {
                         quote! {
                             {
                                 #prog_setup
                                 #args_setup
-                                if let Some(__rc) = __dispatch_dynamic_fn(#shell_arg, #prog_ref, #args_slice)? {
-                                    #post_sync
-                                    __rc == 0
+                                if #prog_ref.is_empty() {
+                                    __shell.set_status(0);
+                                    true
                                 } else {
-                                    __shell.run_command(#prog_ref, #args_slice).is_ok_and(|__rc| __rc == 0)
+                                    #core_bool
+                                }
+                            }
+                        }
+                    } else if prog_setup.is_empty()
+                        && args_setup.is_empty()
+                        && !(is_dynamic_cmd && !bypass_fns)
+                    {
+                        core_bool
+                    } else {
+                        quote! {
+                            {
+                                #prog_setup
+                                #args_setup
+                                #core_bool
+                            }
+                        }
+                    }
+                } else {
+                    let (redir_bindings, redirect_specs) =
+                        emit_redirect_specs_with_bindings(scope, &cmd.redirects);
+                    let run_redir = quote! {
+                        __shell
+                            .run_command_with_redirects(#prog_ref, #args_slice, &[], &[#(#redirect_specs),*])
+                            .is_ok_and(|__rc| __rc == 0)
+                    };
+                    if can_be_empty_noop {
+                        let (_, redirect_specs_empty) =
+                            emit_redirect_specs_with_bindings(scope, &cmd.redirects);
+                        quote! {
+                            {
+                                #prog_setup
+                                #args_setup
+                                #(#redir_bindings)*
+                                if #prog_ref.is_empty() {
+                                    let _ = __shell.apply_captured_redirects(&[], &[#(#redirect_specs_empty),*]);
+                                    __shell.set_status(0);
+                                    true
+                                } else {
+                                    #run_redir
                                 }
                             }
                         }
@@ -2518,21 +2837,9 @@ fn emit_bool_stmt(ctx: &CodegenCtx, scope: &mut Scope, stmt: &Stmt) -> TokenStre
                             {
                                 #prog_setup
                                 #args_setup
-                                __shell.run_command(#prog_ref, #args_slice).is_ok_and(|__rc| __rc == 0)
+                                #(#redir_bindings)*
+                                #run_redir
                             }
-                        }
-                    }
-                } else {
-                    let (redir_bindings, redirect_specs) =
-                        emit_redirect_specs_with_bindings(scope, &cmd.redirects);
-                    quote! {
-                        {
-                            #prog_setup
-                            #args_setup
-                            #(#redir_bindings)*
-                            __shell
-                                .run_command_with_redirects(#prog_ref, #args_slice, &[], &[#(#redirect_specs),*])
-                                .is_ok_and(|__rc| __rc == 0)
                         }
                     }
                 };
@@ -2717,6 +3024,7 @@ fn emit_in_process_pipeline_stages(
 ) -> TokenStream {
     let len = pipeline.commands.len();
     let mut stmts = vec![
+        quote! { let __saved_pipe_stdin = __shell.peek_stdin_state(); },
         quote! { let mut __pipe_buf: Vec<u8> = Vec::new(); },
         quote! { let mut __pipe_rc: i32 = 0; },
     ];
@@ -2734,20 +3042,12 @@ fn emit_in_process_pipeline_stages(
         }
         let body = emit_stmt(ctx, &mut stage_scope, cmd_stmt);
         stmts.push(body);
-        stmts.push(quote! {
-            let __stage_rc = __shell.last_status;
-            if __shell.pipefail {
-                if __stage_rc != 0 {
-                    __pipe_rc = __stage_rc;
-                }
-            } else {
-                __pipe_rc = __stage_rc;
-            }
-        });
+        stmts.push(quote! { __shell.update_pipeline_rc(&mut __pipe_rc); });
         if !is_last {
             stmts.push(quote! { __pipe_buf = __shell.pop_stdout_capture_raw(); });
         }
     }
+    stmts.push(quote! { __shell.set_stdin_state(__saved_pipe_stdin); });
     quote! { #(#stmts)* }
 }
 
@@ -2757,7 +3057,18 @@ fn collect_pipeline_stages(scope: &Scope, pipeline: &PipelineStmt) -> Option<Vec
         let Stmt::Command(cmd) = cmd_stmt else {
             return None;
         };
+        if !cmd.redirects.is_empty() || !cmd.env_assignments.is_empty() {
+            return None;
+        }
         let name_word = cmd.name.as_ref()?;
+        if word_needs_splitting(name_word)
+            || word_needs_globbing(name_word)
+            || is_quoted_all_args(name_word)
+            || word_has_dynamic_parts(name_word)
+            || cmd.args.iter().any(word_needs_expansion)
+        {
+            return None;
+        }
         let prog = emit_word_str_expr(scope, name_word);
         let args: Vec<TokenStream> = cmd
             .args
@@ -3063,67 +3374,100 @@ fn pipeline_calls_defined_fn(
 
 fn stmt_uses_in_process_capture(functions: &HashMap<String, syn::Ident>, stmt: &Stmt) -> bool {
     stmt_calls_defined_fn(functions, stmt)
-        || matches!(
-            stmt,
-            Stmt::Command(cmd)
-                if cmd.name.as_ref().is_some_and(|w| {
-                    matches!(
-                        w.raw.as_str(),
-                        "command"
-                            | "type"
-                            | "umask"
-                            | "pwd"
-                            | "echo"
-                            | "cd"
-                            | "true"
-                            | "false"
-                            | ":"
-                            | "let"
-                            | "declare"
-                            | "typeset"
-                            | "shopt"
-                    ) || (w.raw == "printf"
-                        && cmd
-                            .args
-                            .iter()
-                            .any(|a| a.raw == "-v" || a.raw.contains("%(")))
-                })
-        )
+        || match stmt {
+            Stmt::Command(cmd) => cmd.name.as_ref().is_some_and(|w| {
+                matches!(
+                    w.raw.as_str(),
+                    "command"
+                        | "type"
+                        | "umask"
+                        | "pwd"
+                        | "echo"
+                        | "cd"
+                        | "true"
+                        | "false"
+                        | ":"
+                        | "let"
+                        | "declare"
+                        | "typeset"
+                        | "shopt"
+                        | "eval"
+                        | "source"
+                        | "."
+                ) || (w.raw == "printf"
+                    && cmd
+                        .args
+                        .iter()
+                        .any(|a| a.raw == "-v" || a.raw.contains("%(")))
+            }),
+            Stmt::Block(b) => b
+                .statements
+                .iter()
+                .any(|s| stmt_uses_in_process_capture(functions, s)),
+            Stmt::AndOr(ao) => {
+                stmt_uses_in_process_capture(functions, &ao.first)
+                    || ao
+                        .rest
+                        .iter()
+                        .any(|r| stmt_uses_in_process_capture(functions, &r.rhs))
+            }
+            Stmt::Pipeline(p) => p
+                .commands
+                .iter()
+                .any(|c| stmt_uses_in_process_capture(functions, c)),
+            _ => false,
+        }
+}
+
+fn emit_in_process_subst_block(scope: &Scope, stmt: &Stmt, raw: bool) -> TokenStream {
+    let ctx = CodegenCtx::subshell_from_scope(scope);
+    let mut subst_scope = scope.clone();
+    subst_scope.unguarded = true;
+    let body = emit_stmt(&ctx, &mut subst_scope, stmt);
+    let pop_expr = if raw {
+        quote! { String::from_utf8_lossy(&__shell.pop_stdout_capture_raw()).into_owned() }
+    } else {
+        quote! { __shell.pop_stdout_capture() }
+    };
+    quote! {
+        {
+            let __saved_cwd = std::env::current_dir().ok();
+            let __saved_vars = __shell.vars_snapshot();
+            __shell.push_stdout_capture();
+            #body
+            let __out = #pop_expr;
+            __shell.restore_vars(__saved_vars);
+            if let Some(__d) = __saved_cwd {
+                let _ = std::env::set_current_dir(__d);
+            }
+            __out
+        }
+    }
 }
 
 fn emit_command_subst_raw_expr(scope: &Scope, stmt: &Stmt, fallback_raw: &str) -> TokenStream {
     if stmt_uses_in_process_capture(&scope.functions, stmt) {
-        let ctx = CodegenCtx {
-            functions: scope.functions.clone(),
-            redefined_functions: HashSet::new(),
-            fn_def_idents: HashMap::new(),
-            all_functions: Vec::new(),
-            source_name: scope.source_name.clone(),
-        };
-        let mut subst_scope = scope.clone();
-        subst_scope.unguarded = true;
-        let body = emit_stmt(&ctx, &mut subst_scope, stmt);
-        return quote! {
-            {
-                let __saved_vars = __shell.vars_snapshot();
-                __shell.push_stdout_capture();
-                #body
-                let __out = String::from_utf8_lossy(&__shell.pop_stdout_capture_raw()).into_owned();
-                __shell.restore_vars(__saved_vars);
-                __out
-            }
-        };
+        return emit_in_process_subst_block(scope, stmt, true);
     }
 
     if let Stmt::Command(cmd) = stmt {
         if let Some(name_word) = &cmd.name {
-            let prog = emit_word_str_expr(scope, name_word);
-            let args: Vec<TokenStream> = cmd
-                .args
-                .iter()
-                .map(|w| emit_word_str_expr(scope, w))
-                .collect();
-            return quote! { bash2rust_runtime::command_subst_raw(#prog, &[#(#args),*])?.0 };
+            if !word_needs_splitting(name_word)
+                && !word_needs_globbing(name_word)
+                && !is_quoted_all_args(name_word)
+                && !word_has_dynamic_parts(name_word)
+                && !cmd.args.iter().any(word_needs_expansion)
+                && cmd.redirects.is_empty()
+            {
+                let prog = emit_word_str_expr(scope, name_word);
+                let args: Vec<TokenStream> = cmd
+                    .args
+                    .iter()
+                    .map(|w| emit_word_str_expr(scope, w))
+                    .collect();
+                return quote! { bash2rust_runtime::command_subst_raw(#prog, &[#(#args),*])?.0 };
+            }
+            return emit_in_process_subst_block(scope, stmt, true);
         }
     }
     emit_command_subst_expr(scope, stmt, fallback_raw)
@@ -3131,26 +3475,7 @@ fn emit_command_subst_raw_expr(scope: &Scope, stmt: &Stmt, fallback_raw: &str) -
 
 fn emit_command_subst_expr(scope: &Scope, stmt: &Stmt, fallback_raw: &str) -> TokenStream {
     if stmt_uses_in_process_capture(&scope.functions, stmt) {
-        let ctx = CodegenCtx {
-            functions: scope.functions.clone(),
-            redefined_functions: HashSet::new(),
-            fn_def_idents: HashMap::new(),
-            all_functions: Vec::new(),
-            source_name: scope.source_name.clone(),
-        };
-        let mut subst_scope = scope.clone();
-        subst_scope.unguarded = true;
-        let body = emit_stmt(&ctx, &mut subst_scope, stmt);
-        return quote! {
-            {
-                let __saved_vars = __shell.vars_snapshot();
-                __shell.push_stdout_capture();
-                #body
-                let __out = __shell.pop_stdout_capture();
-                __shell.restore_vars(__saved_vars);
-                __out
-            }
-        };
+        return emit_in_process_subst_block(scope, stmt, false);
     }
 
     match stmt {
@@ -3167,45 +3492,35 @@ fn emit_command_subst_expr(scope: &Scope, stmt: &Stmt, fallback_raw: &str) -> To
                 }
             }
             if let Some(name_word) = &cmd.name {
+                let (prog_setup, prog_ref, args_setup, args_slice, can_be_empty_noop) =
+                    emit_cmd_prog_and_args_setup(scope, name_word, &cmd.args);
                 if !cmd.redirects.is_empty() || is_quoted_all_args(name_word) {
-                    let (prog_setup, prog_ref, args_setup, args_slice) = if is_quoted_all_args(
-                        name_word,
-                    ) {
-                        let (extra_setup, _) = emit_command_args_setup(scope, &cmd.args);
-                        (
-                            quote! { let __prog = args.first().copied().unwrap_or("").to_owned(); },
-                            quote! { &__prog },
-                            quote! {
-                                #extra_setup
-                                let mut __full_args: Vec<String> = args.iter().skip(1).map(|s| (*s).to_owned()).collect();
-                                __full_args.extend(__args);
-                                let __full_arg_refs: Vec<&str> = __full_args.iter().map(String::as_str).collect();
-                            },
-                            quote! { &__full_arg_refs },
-                        )
-                    } else {
-                        let prog_string = emit_word_string_expr(scope, name_word);
-                        let (args_setup, args_slice) = emit_command_args_setup(scope, &cmd.args);
-                        (
-                            quote! { let __prog = #prog_string; },
-                            quote! { &__prog },
-                            args_setup,
-                            args_slice,
-                        )
-                    };
                     let (redir_bindings, redir_specs) =
                         emit_redirect_specs_with_bindings(scope, &cmd.redirects);
+                    let run_subst = quote! {
+                        __shell.command_subst_with_redirects(#prog_ref, #args_slice, &[#(#redir_specs),*])?
+                    };
+                    let guarded = if can_be_empty_noop {
+                        quote! {
+                            if #prog_ref.is_empty() {
+                                __shell.set_status(0);
+                                String::new()
+                            } else {
+                                #run_subst
+                            }
+                        }
+                    } else {
+                        run_subst
+                    };
                     return quote! {
                         {
                             #prog_setup
                             #args_setup
                             #(#redir_bindings)*
-                            __shell.command_subst_with_redirects(#prog_ref, #args_slice, &[#(#redir_specs),*])?
+                            #guarded
                         }
                     };
                 }
-                let prog_string = emit_word_string_expr(scope, name_word);
-                let (args_setup, args_slice) = emit_command_args_setup(scope, &cmd.args);
                 if word_has_dynamic_parts(name_word) {
                     let shell_arg = if scope.in_function {
                         quote! { __shell }
@@ -3213,26 +3528,41 @@ fn emit_command_subst_expr(scope: &Scope, stmt: &Stmt, fallback_raw: &str) -> To
                         quote! { &mut __shell }
                     };
                     let post_sync = emit_post_call_sync(scope);
+                    let run_dyn = quote! {
+                        __shell.push_stdout_capture();
+                        if __dispatch_dynamic_fn(#shell_arg, #prog_ref, #args_slice)?.is_some() {
+                            #post_sync
+                            __shell.pop_stdout_capture()
+                        } else {
+                            let _ = __shell.pop_stdout_capture_raw();
+                            __shell.command_subst_with_redirects(#prog_ref, #args_slice, &[])?
+                        }
+                    };
+                    let guarded = if can_be_empty_noop {
+                        quote! {
+                            if #prog_ref.is_empty() {
+                                __shell.set_status(0);
+                                String::new()
+                            } else {
+                                #run_dyn
+                            }
+                        }
+                    } else {
+                        run_dyn
+                    };
                     return quote! {
                         {
-                            let __prog = #prog_string;
+                            #prog_setup
                             #args_setup
-                            __shell.push_stdout_capture();
-                            if __dispatch_dynamic_fn(#shell_arg, &__prog, #args_slice)?.is_some() {
-                                #post_sync
-                                __shell.pop_stdout_capture()
-                            } else {
-                                let _ = __shell.pop_stdout_capture_raw();
-                                __shell.command_subst_with_redirects(&__prog, #args_slice, &[])?
-                            }
+                            #guarded
                         }
                     };
                 }
                 return quote! {
                     {
-                        let __prog = #prog_string;
+                        #prog_setup
                         #args_setup
-                        __shell.command_subst_with_redirects(&__prog, #args_slice, &[])?
+                        __shell.command_subst_with_redirects(#prog_ref, #args_slice, &[])?
                     }
                 };
             }
@@ -3240,16 +3570,10 @@ fn emit_command_subst_expr(scope: &Scope, stmt: &Stmt, fallback_raw: &str) -> To
         Stmt::Pipeline(pipeline) => {
             if !pipeline_calls_defined_fn(&scope.functions, pipeline) {
                 if let Some(stages) = collect_pipeline_stages(scope, pipeline) {
-                    return quote! { bash2rust_runtime::run_pipeline_subst(&[#(#stages),*])? };
+                    return quote! { __shell.run_pipeline_subst(&[#(#stages),*])? };
                 }
             }
-            let ctx = CodegenCtx {
-                functions: scope.functions.clone(),
-                redefined_functions: HashSet::new(),
-                fn_def_idents: HashMap::new(),
-                all_functions: Vec::new(),
-                source_name: scope.source_name.clone(),
-            };
+            let ctx = CodegenCtx::subshell_from_scope(scope);
             let mut subst_scope = scope.clone();
             subst_scope.unguarded = true;
             let body = emit_stmt(&ctx, &mut subst_scope, stmt);
@@ -3276,13 +3600,7 @@ fn emit_command_subst_expr(scope: &Scope, stmt: &Stmt, fallback_raw: &str) -> To
         | Stmt::ArithFor(_)
         | Stmt::Loop(_)
         | Stmt::Test(_) => {
-            let ctx = CodegenCtx {
-                functions: scope.functions.clone(),
-                redefined_functions: HashSet::new(),
-                fn_def_idents: HashMap::new(),
-                all_functions: Vec::new(),
-                source_name: scope.source_name.clone(),
-            };
+            let ctx = CodegenCtx::subshell_from_scope(scope);
             let mut subst_scope = scope.clone();
             subst_scope.unguarded = true;
             let body = emit_stmt(&ctx, &mut subst_scope, stmt);
@@ -3869,19 +4187,19 @@ fn try_emit_pure_arith_atom(scope: &Scope, atom: &str) -> Option<TokenStream> {
     if let Ok(n) = s.parse::<i64>() {
         return Some(quote! { #n });
     }
-    let var_name = s.strip_prefix('$').unwrap_or(s);
-    if !var_name.is_empty()
-        && var_name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && !var_name.chars().next().is_some_and(|c| c.is_ascii_digit())
+    if s.starts_with('$') {
+        return None;
+    }
+    if !s.is_empty()
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !s.chars().next().is_some_and(|c| c.is_ascii_digit())
     {
-        if let Some(binding) = scope.get(var_name) {
+        if let Some(binding) = scope.get(s) {
             let ident = &binding.ident;
             return match binding.ty {
-                VarType::OwnedString | VarType::StrSlice => {
-                    Some(quote! { #ident.trim().parse::<i64>().unwrap_or(0) })
-                }
+                VarType::OwnedString | VarType::StrSlice => Some(quote! {
+                    #ident.trim().parse::<i64>().unwrap_or_else(|_| __shell.eval_arith_no_expand(&#ident))
+                }),
                 VarType::OwnedArray => None,
             };
         }
@@ -3968,8 +4286,9 @@ fn emit_arith_eval_i64(scope: &Scope, expr: &str) -> TokenStream {
     }
     let mut pre_sync = Vec::new();
     let mut post_sync = Vec::new();
+    let has_dollar = expr.contains('$');
     for (bash_name, binding) in &scope.vars {
-        if expr.contains(bash_name.as_str()) {
+        if has_dollar || expr.contains(bash_name.as_str()) {
             let ident = &binding.ident;
             match binding.ty {
                 VarType::OwnedString => {
@@ -4081,7 +4400,91 @@ fn emit_shift_stmt(scope: &Scope, args: &[Word]) -> TokenStream {
     }
 }
 
+fn word_literal_str(word: &Word) -> Option<String> {
+    if word.parts.is_empty() {
+        return Some(unquote_bash_word(&word.raw));
+    }
+    if word.parts.len() == 1 {
+        if let WordPart::Literal(lit) = &word.parts[0] {
+            return Some(lit.clone());
+        }
+    }
+    None
+}
+
+fn emit_cmd_prog_and_args_setup(
+    scope: &Scope,
+    effective_name: &Word,
+    effective_args: &[Word],
+) -> (TokenStream, TokenStream, TokenStream, TokenStream, bool) {
+    if is_quoted_all_args(effective_name) {
+        let (args_setup, args_slice) = if effective_args.is_empty() {
+            (
+                quote! {
+                    let __full_args: Vec<String> = args.iter().skip(1).map(|s| (*s).to_owned()).collect();
+                    let __full_arg_refs: Vec<&str> = __full_args.iter().map(String::as_str).collect();
+                },
+                quote! { &__full_arg_refs },
+            )
+        } else {
+            let (extra_setup, extra_slice) = emit_command_args_setup(scope, effective_args);
+            (
+                quote! {
+                    #extra_setup
+                    let mut __full_args: Vec<String> = args.iter().skip(1).map(|s| (*s).to_owned()).collect();
+                    __full_args.extend(#extra_slice.iter().map(|s| (*s).to_owned()));
+                    let __full_arg_refs: Vec<&str> = __full_args.iter().map(String::as_str).collect();
+                },
+                quote! { &__full_arg_refs },
+            )
+        };
+        return (
+            quote! { let __prog = args.first().copied().unwrap_or("").to_owned(); },
+            quote! { &__prog },
+            args_setup,
+            args_slice,
+            false,
+        );
+    }
+
+    if word_needs_splitting(effective_name) || word_needs_globbing(effective_name) {
+        let mut all_words = Vec::with_capacity(1 + effective_args.len());
+        all_words.push(effective_name.clone());
+        all_words.extend_from_slice(effective_args);
+        let expand_stmts = emit_expanded_word_vec(scope, &all_words, quote! { __cmd_words });
+        return (
+            quote! {
+                #expand_stmts
+                let __prog = __cmd_words.first().map(String::as_str).unwrap_or("");
+            },
+            quote! { __prog },
+            quote! {
+                let __arg_refs: Vec<&str> = __cmd_words.iter().skip(1).map(String::as_str).collect();
+            },
+            quote! { &__arg_refs },
+            true,
+        );
+    }
+
+    let (args_setup, args_slice) = emit_command_args_setup(scope, effective_args);
+    if let Some(lit) = word_literal_str(effective_name) {
+        (quote! {}, quote! { #lit }, args_setup, args_slice, false)
+    } else {
+        let prog_string = emit_word_string_expr(scope, effective_name);
+        (
+            quote! { let __prog = #prog_string; },
+            quote! { &__prog },
+            args_setup,
+            args_slice,
+            false,
+        )
+    }
+}
+
 fn emit_command_args_setup(scope: &Scope, effective_args: &[Word]) -> (TokenStream, TokenStream) {
+    if effective_args.is_empty() {
+        return (quote! {}, quote! { &[] });
+    }
     if effective_args.iter().any(word_needs_expansion) {
         let expand_stmts = emit_expanded_word_vec(scope, effective_args, quote! { __args });
         (
@@ -4092,14 +4495,22 @@ fn emit_command_args_setup(scope: &Scope, effective_args: &[Word]) -> (TokenStre
             quote! { &__arg_refs },
         )
     } else {
-        let arg_strings: Vec<TokenStream> = effective_args
-            .iter()
-            .map(|w| emit_word_string_expr(scope, w))
-            .collect();
+        let mut bindings = Vec::new();
+        let mut refs = Vec::with_capacity(effective_args.len());
+        for (idx, w) in effective_args.iter().enumerate() {
+            if let Some(lit) = word_literal_str(w) {
+                refs.push(quote! { #lit });
+            } else {
+                let expr = emit_word_string_expr(scope, w);
+                let ident = format_ident!("__arg_{idx}");
+                bindings.push(quote! { let #ident = #expr; });
+                refs.push(quote! { #ident.as_str() });
+            }
+        }
         (
             quote! {
-                let __args: Vec<String> = vec![#(#arg_strings),*];
-                let __arg_refs: Vec<&str> = __args.iter().map(String::as_str).collect();
+                #(#bindings)*
+                let __arg_refs = [#(#refs),*];
             },
             quote! { &__arg_refs },
         )
@@ -4143,11 +4554,15 @@ fn emit_direct_fn_call(
         quote! {
             #args_setup
             #(#redir_bindings)*
+            let __saved_fn_stdin = __shell.peek_stdin_state();
             __shell.push_stdin_from_redirects(&[#(#redir_specs_in),*])?;
             __shell.push_stdout_capture();
+            __shell.push_stderr_capture();
             #call_stmt
             let __captured = __shell.pop_stdout_capture_raw();
-            __shell.apply_captured_redirects(&__captured, &[#(#redir_specs_out),*])?;
+            let __captured_err = __shell.pop_stderr_capture_raw();
+            __shell.set_stdin_state(__saved_fn_stdin);
+            __shell.apply_captured_stdio_redirects(&__captured, &__captured_err, &[#(#redir_specs_out),*])?;
             #post_sync
         }
     }
