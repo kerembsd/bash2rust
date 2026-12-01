@@ -13,6 +13,7 @@
 <p align="center">
   <a href="https://github.com/kerembsd/bash2rust/actions/workflows/ci.yml"><img src="https://github.com/kerembsd/bash2rust/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/kerembsd/bash2rust/actions/workflows/release.yml"><img src="https://github.com/kerembsd/bash2rust/actions/workflows/release.yml/badge.svg" alt="Release" /></a>
+  <a href="https://github.com/kerembsd/bash2rust/releases/latest"><img src="https://img.shields.io/github/v/release/kerembsd/bash2rust?label=release&amp;color=blue" alt="GitHub Release" /></a>
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue.svg" alt="License" /></a>
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-stable-orange.svg" alt="Rust" /></a>
   <br />
@@ -65,7 +66,7 @@
 | # | Platform | Target / Shell | Coverage | Status |
 | :---: | :--- | :--- | :--- | :--- |
 | 1 | Ubuntu Linux (`x86_64`) | `x86_64-unknown-linux-gnu` / GNU Bash | Workspace build, `rustfmt`, `clippy -D warnings`, unit & differential tests, release binary | [![CI](https://github.com/kerembsd/bash2rust/actions/workflows/ci.yml/badge.svg)](https://github.com/kerembsd/bash2rust/actions/workflows/ci.yml) [![Release](https://github.com/kerembsd/bash2rust/actions/workflows/release.yml/badge.svg)](https://github.com/kerembsd/bash2rust/actions/workflows/release.yml) |
-| 2 | macOS (`aarch64`) | `aarch64-apple-darwin` / GNU Bash 5.3 & Bash 3.2 | Full `56/56` Bash 5.3 corpus parity, `neofetch-rs` benchmarks, `pure-bash-bible`, release binary | [![Release](https://github.com/kerembsd/bash2rust/actions/workflows/release.yml/badge.svg)](https://github.com/kerembsd/bash2rust/actions/workflows/release.yml) |
+| 2 | macOS (`aarch64`) | `aarch64-apple-darwin` / GNU Bash 5.3 & Bash 3.2 | Full `56/56` Bash 5.3 corpus parity, `acme-rs`, `neofetch-rs`, `pure-bash-bible`, release binary | [![Release](https://github.com/kerembsd/bash2rust/actions/workflows/release.yml/badge.svg)](https://github.com/kerembsd/bash2rust/actions/workflows/release.yml) |
 | 3 | Arch Linux VM (`x86_64`) | Arch Linux live-ISO / GNU Bash 5.x | End-to-end interactive TUI verification for `kerembsd/archinstall-tui-rs` | Verified |
 
 ---
@@ -86,7 +87,7 @@
 
 ### 1. How to Install
 
-Install the `bash2rust` CLI directly from GitHub or from a local checkout (requires Rust `1.88.0` or newer):
+Install the `bash2rust` CLI directly from GitHub or from a local checkout (requires Rust `1.88.0` or newer), or download prebuilt `x86_64-unknown-linux-gnu` and `aarch64-apple-darwin` archives from the [Releases page](https://github.com/kerembsd/bash2rust/releases):
 
 ```bash
 cargo install --git https://github.com/kerembsd/bash2rust

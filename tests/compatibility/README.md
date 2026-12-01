@@ -1,6 +1,6 @@
 # Bash Compatibility Test Corpus
 
-This directory contains **46 self-contained, deterministic Bash scripts** covering 12 core semantic categories for differential testing between system `bash` and `bash2rust`.
+This directory contains **56 self-contained, deterministic Bash scripts** covering 12 core semantic categories for differential testing between system `bash` and `bash2rust`.
 
 All scripts:
 - Start with `#!/usr/bin/env bash` and pass `bash -n`.
@@ -55,3 +55,13 @@ All scripts:
 | 44 | `44_indirect_expansion.sh` | Redirections & Stderr | Indirect `${!var}` expansion at top-level and inside functions under `set -euo pipefail`. |
 | 45 | `45_dynamic_fn_dispatch.sh` | Redirections & Stderr | Dynamic `"$fn_name"` invocation in statements, `if` conditions, `$(...)`, and external fallback. |
 | 46 | `46_nameref_declare_n.sh` | Redirections & Stderr | `declare -n`, `local -n`, and `unset -n` namerefs (`# requires-bash: 4.3`). |
+| 47 | `47_case_mod_and_param_exp.sh` | Case & Parameter Expansion | Case modification (`^`, `^^`, `,`, `,,`, `~`, `~~`), `${var:+alt}`, `${var:=def}`, and `$_` (`# requires-bash: 4.0`). |
+| 48 | `48_arrays_mapfile_assoc.sh` | Redirections & Stderr | `declare -A` associative arrays, `${!arr[@]}`, `mapfile -tn`, and `IFS` array splitting (`# requires-bash: 4.0`). |
+| 49 | `49_printf_strftime_and_read.sh` | Redirections & Stderr | `printf '%(...)T'` strftime formatting, `printf -v`, `%*s`, `"'c"` char codes, and `read -a/-d` (`# requires-bash: 4.2`). |
+| 50 | `50_bash_rematch_shopt_special_vars.sh` | set -euo pipefail | `[[ ... =~ ... ]]` (`BASH_REMATCH`), `shopt -s extdebug`, `declare -F`, `$BASH_VERSINFO`, and `$FUNCNAME` (`# requires-bash: 4.0`). |
+| 51 | `51_brace_expansion_and_arith.sh` | Arithmetic & C-Style Loops | Brace lists/ranges (`{0..10}`, `{00..04}`, `{a..e}`, `{1..10..2}`), `base#num` hex arithmetic, and ternary `?:` (`# requires-bash: 4.0`). |
+| 52 | `52_proc_subst_and_redirects.sh` | Redirections & Stderr | Bare `>file` empty-file creation, `$(<file)`, `trap '...' EXIT`, `set -f`, and `$*`. |
+| 53 | `53_eval_and_dynamic_fn.sh` | Redirections & Stderr | Native `eval` defining functions that call compiled helpers and vice versa, plus `eval` variable assignments. |
+| 54 | `54_neofetch_param_and_arith.sh` | Arithmetic & C-Style Loops | `${*//[[:space:]]/}`, `${arr[idx]/pat/rep}`, `$'...'` quoted glob escaping, `((${h/ *} == 0))`, `$(...)` in `$((...))`, `arr[idx]++`, and `[[ -O ]]`. |
+| 55 | `55_acme_sh_regressions.sh` | Redirections & Stderr | `eval_arith` indirect variable expansion, unquoted `$VAR` command splitting, `eval` stderr redirects, default `IFS`, and dynamic `source` `type`/`command -v` + redirects. |
+| 56 | `56_acme_pipe_stdin_and_subshell_return.sh` | Subshells | Pipeline POSIX stdin preservation across non-reading `$(...)` probes, output-only fn redirects, and subshell `return` exit codes. |
