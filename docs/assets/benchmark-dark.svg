@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 330" width="900" height="330" role="img" aria-label="Real-world speedups and acme.sh standalone Rust binary summary">
+  <rect x="1" y="1" width="898" height="328" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="28" y="36" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="700" fill="#e6edf3">Real-World Speedups (GNU Bash 5.3 vs. Standalone Rust Release Binary)</text>
+  <text x="28" y="56" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#8b949e">macOS aarch64 · median wall-clock speedup factor (higher is faster, 2 warmups + 10 runs)</text>
+  <line x1="28" y1="68" x2="872" y2="68" stroke="#30363d" stroke-width="1"/>
+
+  <!-- Row 1: acme-rs version -->
+  <text x="28" y="99" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">acme-rs --version</text>
+  <rect x="245" y="85" width="410" height="18" rx="4" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <rect x="245" y="85" width="376" height="18" rx="4" fill="#f74c00"/>
+  <text x="670" y="99" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#f74c00">4.59x <tspan font-weight="400" fill="#8b949e">(41.0 ms -> 8.9 ms)</tspan></text>
+
+  <!-- Row 2: neofetch-rs version -->
+  <text x="28" y="133" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">neofetch-rs --version</text>
+  <rect x="245" y="119" width="410" height="18" rx="4" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <rect x="245" y="119" width="339" height="18" rx="4" fill="#f74c00"/>
+  <text x="670" y="133" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#f74c00">4.13x <tspan font-weight="400" fill="#8b949e">(CLI startup &amp; flags)</tspan></text>
+
+  <!-- Row 3: acme-rs create-csr -->
+  <text x="28" y="167" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">acme-rs --create-csr</text>
+  <rect x="245" y="153" width="410" height="18" rx="4" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <rect x="245" y="153" width="202" height="18" rx="4" fill="#f74c00" fill-opacity="0.88"/>
+  <text x="670" y="167" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#e6edf3">2.46x <tspan font-weight="400" fill="#8b949e">(172.3 ms -> 70.1 ms)</tspan></text>
+
+  <!-- Row 4: acme-rs mock issue -->
+  <text x="28" y="201" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">acme-rs mock --issue</text>
+  <rect x="245" y="187" width="410" height="18" rx="4" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <rect x="245" y="187" width="122" height="18" rx="4" fill="#4eaa25"/>
+  <text x="670" y="201" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#4eaa25">1.49x <tspan font-weight="400" fill="#8b949e">(2.23 s -> 1.49 s*)</tspan></text>
+
+  <!-- Row 5: neofetch-rs stdout -->
+  <text x="28" y="235" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#e6edf3">neofetch-rs --stdout</text>
+  <rect x="245" y="221" width="410" height="18" rx="4" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <rect x="245" y="221" width="115" height="18" rx="4" fill="#4eaa25"/>
+  <text x="670" y="235" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="700" fill="#4eaa25">1.40x <tspan font-weight="400" fill="#8b949e">(sysctl/profiler*)</tspan></text>
+
+  <!-- Bottom pipeline callout card -->
+  <rect x="28" y="262" width="844" height="48" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="44" y="291" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="700" fill="#4eaa25">acme.sh (10,099 LOC)</text>
+  <text x="218" y="291" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#8b949e">--&gt; bash2rust --standalone --&gt;</text>
+  <text x="448" y="291" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="700" fill="#f74c00">acme-rs</text>
+  <text x="514" y="291" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" fill="#e6edf3">(4.20 MiB stripped · 0 UNSUPPORTED · 15/15 ACME E2E)</text>
+</svg>
