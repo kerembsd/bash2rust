@@ -171,7 +171,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "bash2rust-ai"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -185,7 +185,7 @@ dependencies = [
 
 [[package]]
 name = "bash2rust-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "bash2rust-ai",
@@ -200,7 +200,7 @@ dependencies = [
 
 [[package]]
 name = "bash2rust-codegen"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bash2rust-ir",
  "bash2rust-parser",
@@ -213,7 +213,7 @@ dependencies = [
 
 [[package]]
 name = "bash2rust-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -229,14 +229,14 @@ dependencies = [
 
 [[package]]
 name = "bash2rust-ir"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "bash2rust-parser"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bash2rust-ir",
  "brush-parser",
@@ -247,7 +247,7 @@ dependencies = [
 
 [[package]]
 name = "bash2rust-runtime"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libc",
  "regex",
@@ -256,7 +256,7 @@ dependencies = [
 
 [[package]]
 name = "bash2rust-verify"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",

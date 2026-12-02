@@ -37,7 +37,7 @@
 ---
 
 **Turn real-world Bash scripts into fast, standalone Rust binaries.**
-Validated end-to-end on [`acme.sh`](https://github.com/kerembsd/acme-rs) (`10,099` LOC — full RFC 8555 ACME v2 parity, **1.5×–4.6×** faster), [`neofetch`](https://github.com/kerembsd/neofetch-rs) (`11,592` LOC — **1.4×–4.1×** faster), and [`archinstall_tui`](https://github.com/kerembsd/archinstall-tui-rs) (`3,815` LOC). Generated crates use a synchronous POSIX runtime (`libc`, `regex`, `thiserror`) with **zero `tokio`**.
+Validated end-to-end on [`testssl.sh`](https://github.com/kerembsd/testssl-rs) (`26,886` LOC — **11/11** TLS 1.2/1.3 E2E parity, up to **2.21×** faster), [`acme.sh`](https://github.com/kerembsd/acme-rs) (`10,099` LOC — full RFC 8555 ACME v2 parity, **1.5×–4.6×** faster), [`neofetch`](https://github.com/kerembsd/neofetch-rs) (`11,592` LOC — **1.4×–4.1×** faster), and [`archinstall_tui`](https://github.com/kerembsd/archinstall-tui-rs) (`3,815` LOC). Generated crates use a synchronous POSIX runtime (`libc`, `regex`, `thiserror`) with **zero `tokio`**.
 
 ## Quick Start
 
@@ -112,6 +112,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | Target | Scale / Scope | Verification & Benchmark Summary | Status |
 | :--- | :--- | :--- | :--- |
+| [kerembsd/testssl-rs](https://github.com/kerembsd/testssl-rs) | `26,886` lines of Bash (`testssl/testssl.sh` `3.3dev`) | `11/11` TLS 1.2/1.3 + `10/10` TLS 1.2 E2E parity (`0` `UNSUPPORTED`); `2.21×` faster on `-V` / `1.04×–1.08×` on live scans | [![CI](https://github.com/kerembsd/testssl-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/kerembsd/testssl-rs/actions/workflows/ci.yml) |
 | [kerembsd/acme-rs](https://github.com/kerembsd/acme-rs) | `10,099` lines of POSIX shell (`acmesh-official/acme.sh`) | `28/28` Tier A + `15/15` RFC 8555 ACME v2 E2E parity; `4.59x` faster on `--version` / `1.49x` on mock `--issue` | [![CI](https://github.com/kerembsd/acme-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/kerembsd/acme-rs/actions/workflows/ci.yml) |
 | [kerembsd/neofetch-rs](https://github.com/kerembsd/neofetch-rs) | `11,592` lines of Bash | `3.8x–4.1x` faster on `--version` / `--help`; `1.28x–1.40x` faster on `--stdout --config none`; `--off --stdout` parity verified | [![CI](https://github.com/kerembsd/neofetch-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/kerembsd/neofetch-rs/actions/workflows/ci.yml) |
 | [kerembsd/archinstall-tui-rs](https://github.com/kerembsd/archinstall-tui-rs) | `3,815` lines of Bash (`kerembsd/archinstall_tui`) | Full interactive TUI transpiled and verified end-to-end on an Arch Linux live-ISO VM | [![CI](https://github.com/kerembsd/archinstall-tui-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/kerembsd/archinstall-tui-rs/actions/workflows/ci.yml) |
@@ -125,7 +126,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | # | Platform | Target / Shell | Coverage | Status |
 | :---: | :--- | :--- | :--- | :--- |
 | 1 | Ubuntu Linux (`x86_64`) | `x86_64-unknown-linux-gnu` / GNU Bash | Workspace build, `rustfmt`, `clippy -D warnings`, unit & differential tests, release binary | [![CI](https://github.com/kerembsd/bash2rust/actions/workflows/ci.yml/badge.svg)](https://github.com/kerembsd/bash2rust/actions/workflows/ci.yml) [![Release](https://github.com/kerembsd/bash2rust/actions/workflows/release.yml/badge.svg)](https://github.com/kerembsd/bash2rust/actions/workflows/release.yml) |
-| 2 | macOS (`aarch64`) | `aarch64-apple-darwin` / GNU Bash 5.3 & Bash 3.2 | Full `59/59` Bash 5.3 corpus parity, `acme-rs`, `neofetch-rs`, `pure-bash-bible`, release binary | [![Release](https://github.com/kerembsd/bash2rust/actions/workflows/release.yml/badge.svg)](https://github.com/kerembsd/bash2rust/actions/workflows/release.yml) |
+| 2 | macOS (`aarch64`) | `aarch64-apple-darwin` / GNU Bash 5.3 & Bash 3.2 | Full `59/59` Bash 5.3 corpus parity, `testssl-rs`, `acme-rs`, `neofetch-rs`, `pure-bash-bible`, release binary | [![Release](https://github.com/kerembsd/bash2rust/actions/workflows/release.yml/badge.svg)](https://github.com/kerembsd/bash2rust/actions/workflows/release.yml) |
 | 3 | Arch Linux VM (`x86_64`) | Arch Linux live-ISO / GNU Bash 5.x | End-to-end interactive TUI verification for `kerembsd/archinstall-tui-rs` | Verified |
 
 ---
