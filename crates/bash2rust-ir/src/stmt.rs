@@ -105,10 +105,12 @@ pub enum RedirectKind {
     OutputTruncate,
     OutputAppend,
     Input,
+    ReadWrite,
     HereString,
     HereDoc { strip_tabs: bool },
     InputProcSubst,
     ReadWriteProcSubst,
+    DupInput { target_fd: u32 },
     DupOutput { target_fd: u32 },
     CloseFd,
 }
@@ -210,7 +212,10 @@ pub enum BinaryTestOp {
     IntGt,
     IntGe,
     RegexMatch,
+    StrContains,
     PatternMatch,
+    StrLt,
+    StrGt,
 }
 
 /// Boolean test expression lowered from `[ ... ]`, `test ...`, or `[[ ... ]]`.
@@ -257,6 +262,12 @@ pub struct CaseStmt {
     pub span: Option<SourceSpan>,
 }
 
+/// A statement executed asynchronously in the background (`cmd &`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundStmt {
+    pub inner: Box<Stmt>,
+}
+
 /// A single IR statement node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -274,6 +285,7 @@ pub enum Stmt {
     Test(TestStmt),
     AndOr(AndOrStmt),
     Pipeline(PipelineStmt),
+    Background(BackgroundStmt),
     Return {
         code: Option<Word>,
         span: Option<SourceSpan>,

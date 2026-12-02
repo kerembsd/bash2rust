@@ -168,6 +168,9 @@ fn resolve_stmt<'a>(
             Stmt::Pipeline(pipeline) => {
                 resolve_stmts(&mut pipeline.commands, provider, report).await?;
             }
+            Stmt::Background(bg) => {
+                resolve_stmt(&mut bg.inner, provider, report).await?;
+            }
             Stmt::Block(block) => {
                 resolve_block(block, provider, report).await?;
             }

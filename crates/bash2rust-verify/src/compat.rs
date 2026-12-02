@@ -342,7 +342,9 @@ fn collect_from_stmts(stmts: &[Stmt], out: &mut Vec<String>) {
 fn collect_from_word(word: &Word, out: &mut Vec<String>) {
     for part in &word.parts {
         match part {
-            WordPart::CommandSubst(inner) => collect_from_stmt(inner, out),
+            WordPart::CommandSubst(inner) | WordPart::ProcessSubst { stmt: inner, .. } => {
+                collect_from_stmt(inner, out)
+            }
             WordPart::ParamExpansion {
                 op:
                     ParamExpansionOp::UseDefault { default, .. }
@@ -521,6 +523,7 @@ fn collect_from_stmt(stmt: &Stmt, out: &mut Vec<String>) {
         }
         Stmt::Function(f) => collect_from_block(&f.body, out),
         Stmt::Block(b) => collect_from_block(b, out),
+        Stmt::Background(bg) => collect_from_stmt(&bg.inner, out),
         Stmt::Source {
             path, args, body, ..
         } => {

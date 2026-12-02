@@ -431,3 +431,227 @@ x="$(eval 'echo hi')"
     );
     syn::parse_file(&rust_code).expect("valid syn::File");
 }
+
+#[test]
+fn avoids_borrow_conflicts_nameref_bloat_and_captures_outlined_locals() {
+    let mut big_body = String::from("local acc=\"0\"\nlocal arr=(a b)\n");
+    for i in 0..90 {
+        big_body.push_str(&format!("acc=\"${{acc}}_{i}\"\necho \"$acc\"\n"));
+    }
+    let src = format!(
+        r#"#!/usr/bin/env bash
+declare -r FIXED="ok"
+val="hello"
+if [[ "$(echo "$val")" =~ ^$(echo hel).*$ ]]; then
+  echo "matched $val $(echo ok)"
+fi
+big_fn() {{
+{big_body}
+  local sub="${{acc:$((1)):2}}"
+  echo "$sub ${{arr[0]}}"
+}}
+big_fn
+"#
+    );
+    let ir = parse_str_to_ir(&src, "regression.sh").expect("parse");
+    let rust_code = generate_rust(&ir).expect("generate rust");
+    assert!(
+        rust_code.contains("__re_lhs") && rust_code.contains("__re_rhs"),
+        "expected pre-bound regex operands in:\n{rust_code}"
+    );
+    assert!(
+        rust_code.contains("__fmt_arg_"),
+        "expected pre-bound format! arguments when CommandSubst present in:\n{rust_code}"
+    );
+    assert!(
+        !rust_code.contains("has_namerefs"),
+        "expected no nameref sync overhead when no -n declaration exists:\n{rust_code}"
+    );
+    assert!(
+        rust_code.contains("__bash2rust_outline_"),
+        "expected large function with locals to outline chunks:\n{rust_code}"
+    );
+    syn::parse_file(&rust_code).expect("valid syn::File");
+
+    let nameref_src = "#!/usr/bin/env bash\ndeclare -n ref=target\ntarget=42\n";
+    let nameref_ir = parse_str_to_ir(nameref_src, "nameref.sh").expect("parse nameref");
+    let nameref_rust = generate_rust(&nameref_ir).expect("generate nameref rust");
+    assert!(
+        nameref_rust.contains("has_namerefs"),
+        "expected nameref sync check when declare -n is present:\n{nameref_rust}"
+    );
+    syn::parse_file(&nameref_rust).expect("valid syn::File");
+}
+
+#[test]
+fn emits_source_read_local_sync_and_int_var_eval() {
+    let src = r#"#!/usr/bin/env bash
+declare -i count=0
+count=2+3
+count+=4
+run_sim() {
+  local names=()
+  local line=""
+  . "$1" 2>/dev/null
+  while read -r line; do
+    echo "$line"
+  done
+  echo "${names[0]}"
+}
+"#;
+    let ir = parse_str_to_ir(src, "sync_int.sh").expect("parse");
+    let rust_code = generate_rust(&ir).expect("generate rust");
+    assert!(
+        rust_code.contains("set_var_eval") && rust_code.contains("append_var_eval"),
+        "expected integer evaluation helpers for declare -i vars in:\n{rust_code}"
+    );
+    assert!(
+        rust_code.contains("__shell.set_local_array(\"names\", names.clone())")
+            && rust_code.contains("names = __shell.get_array(\"names\").to_vec()"),
+        "expected pre/post sync of hoisted locals around dynamic `.` source in:\n{rust_code}"
+    );
+    assert!(
+        rust_code.contains("if let Some(__rv) = __shell.get_var(\"line\")"),
+        "expected read loop local sync in:\n{rust_code}"
+    );
+    syn::parse_file(&rust_code).expect("valid syn::File");
+}
+
+#[test]
+fn pre_expands_command_subst_and_param_inside_arith() {
+    let src = r#"#!/usr/bin/env bash
+hex2dec() { echo 16; }
+tls_hello="0010abcd"
+i=0
+msg_len=$(( 2 * $(hex2dec "${tls_hello:i:4}") ))
+y=$(( $((i + 2)) * 3 ))
+"#;
+    let ir = parse_str_to_ir(src, "arith_expand.sh").expect("parse");
+    let rust_code = generate_rust(&ir).expect("generate rust");
+    assert!(
+        rust_code.contains("__arith_expr") && rust_code.contains("hex2dec("),
+        "expected pre-expansion of $(hex2dec ...) before eval_arith in:\n{rust_code}"
+    );
+    assert!(
+        !rust_code.contains(r#"eval_arith("2 * $(hex2dec"#),
+        "unexpected raw unexpanded command subst passed to eval_arith:\n{rust_code}"
+    );
+    syn::parse_file(&rust_code).expect("valid syn::File");
+}
+
+#[test]
+fn round5_scoped_local_int_brace_bool_and_redefined_dispatch() {
+    let src = r#"#!/usr/bin/env bash
+fn_with_int() {
+    local -i proto=0x10
+    local -i ret=1+2
+    echo "$proto:$ret"
+}
+other_fn() {
+    local proto="tls1_3"
+    if true; then
+        local ret=""
+        ret="ok"
+    fi
+    echo "$proto:$ret"
+}
+parse_date() { echo "gnu"; }
+if true; then
+    parse_date() { echo "bsd"; }
+fi
+x=$(parse_date)
+if parse_date >/dev/null; then
+    { false; } && echo bad
+fi
+[[ "$x" =~ "bsd" ]] && [[ "a" < "b" ]] && [[ "b" > "a" ]]
+"#;
+    let ir = parse_str_to_ir(src, "round5.sh").expect("parse");
+    let rust_code = generate_rust(&ir).expect("generate rust");
+    syn::parse_file(&rust_code).expect("valid syn::File");
+
+    // `other_fn` must NOT emit set_var_eval for `proto` ("tls1_3") or `ret` (""),
+    // and brace group bool must check `last_status == 0` instead of hardcoding `true`.
+    assert!(
+        rust_code.contains("__shell.last_status == 0"),
+        "expected brace group bool to use last_status == 0 in:\n{rust_code}"
+    );
+    assert!(
+        rust_code.contains("__dispatch_dynamic_fn"),
+        "expected dynamic fn dispatch in subshell and bool position in:\n{rust_code}"
+    );
+    assert!(
+        rust_code.contains("test_str_contains"),
+        "expected test_str_contains emission in:\n{rust_code}"
+    );
+    // Ensure `fn_other_fn` assigns `"tls1_3"` directly rather than `set_var_eval("proto", ...)`.
+    let other_body = rust_code
+        .split("fn other_fn(")
+        .nth(1)
+        .expect("other_fn present");
+    let other_body = other_body
+        .split("fn parse_date")
+        .next()
+        .unwrap_or(other_body);
+    assert!(
+        !other_body.contains("set_var_eval(\"proto\"")
+            && !other_body.contains("set_local_var_eval(\"proto\""),
+        "local -i proto in fn_with_int leaked into other_fn:\n{other_body}"
+    );
+    assert!(
+        !other_body.contains("set_var_eval(\"ret\"")
+            && !other_body.contains("set_local_var_eval(\"ret\""),
+        "local -i ret in fn_with_int leaked into other_fn:\n{other_body}"
+    );
+}
+
+#[test]
+fn round6_proc_subst_arg_array_elem_append_and_promoted_local_sync() {
+    let src = r#"#!/usr/bin/env bash
+read_dhbits() { echo "253"; }
+outer_fn() {
+    local -i ret=1
+    inner_fn
+    echo "$ret"
+}
+inner_fn() {
+    local ret=""
+    local i=0
+    if true; then
+        ret=""
+    fi
+    i=$(( i + ret + 1 ))
+    kx[i]+=" $(read_dhbits)"
+}
+openssl verify -CAfile <(cat "/tmp/a.pem" "/tmp/b.pem") "/tmp/c.pem"
+"#;
+    let ir = parse_str_to_ir(src, "round6.sh").expect("parse");
+    let rust_code = generate_rust(&ir).expect("generate rust");
+    syn::parse_file(&rust_code).expect("valid syn::File");
+
+    assert!(
+        rust_code.contains("let __ps_bytes =")
+            && rust_code.contains("create_proc_subst_file(&__ps_bytes)")
+            && rust_code.contains("cleanup_proc_subst"),
+        "expected borrow-safe raw-bytes proc_subst temp file and cleanup in:\n{rust_code}"
+    );
+    assert!(
+        !rust_code.contains("from_utf8_lossy"),
+        "process substitution must keep raw binary bytes without from_utf8_lossy:\n{rust_code}"
+    );
+    assert!(
+        rust_code.contains("append_array_elem"),
+        "expected array element += to emit append_array_elem in:\n{rust_code}"
+    );
+    let inner_body = rust_code
+        .split("fn inner_fn(")
+        .nth(1)
+        .expect("inner_fn present");
+    let inner_body = inner_body
+        .split("fn __dispatch_dynamic_fn")
+        .next()
+        .unwrap_or(inner_body);
+    assert!(
+        !inner_body.contains("__shell.set_var(\"ret\""),
+        "promoted local ret in inner_fn must use set_local_var, not set_var:\n{inner_body}"
+    );
+}

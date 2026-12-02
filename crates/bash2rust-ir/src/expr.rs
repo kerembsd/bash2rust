@@ -17,6 +17,16 @@ pub enum CaseModifyMode {
     ToggleAll,
 }
 
+/// Anchoring mode for `${var/pat/repl}` pattern replacement.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplaceAnchor {
+    #[default]
+    None,
+    Prefix,
+    Suffix,
+}
+
 /// Operation for a `${...}` parameter expansion.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -48,6 +58,8 @@ pub enum ParamExpansionOp {
         pattern: Box<Word>,
         replacement: Box<Word>,
         replace_all: bool,
+        #[serde(default)]
+        anchor: ReplaceAnchor,
     },
     ArrayElemSubstring {
         index: Box<Word>,
@@ -61,6 +73,8 @@ pub enum ParamExpansionOp {
         pattern: Box<Word>,
         replacement: Box<Word>,
         replace_all: bool,
+        #[serde(default)]
+        anchor: ReplaceAnchor,
     },
     ArraySlice {
         offset: Box<Word>,
@@ -75,6 +89,8 @@ pub enum ParamExpansionOp {
         pattern: Box<Word>,
         replacement: Box<Word>,
         replace_all: bool,
+        #[serde(default)]
+        anchor: ReplaceAnchor,
     },
     Substring {
         offset: Box<Word>,
@@ -94,6 +110,7 @@ pub enum WordPart {
     Literal(String),
     VarRef(String),
     CommandSubst(Box<Stmt>),
+    ProcessSubst { read: bool, stmt: Box<Stmt> },
     ArithExpansion(String),
     ParamExpansion { name: String, op: ParamExpansionOp },
 }

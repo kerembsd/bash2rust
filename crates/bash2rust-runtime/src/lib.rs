@@ -3,7 +3,7 @@
 //! All process execution uses `std::process::Command` directly without invoking `sh -c`.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Write};
@@ -39,16 +39,38 @@ extern "C" fn handle_sigterm(_: libc::c_int) {
     SIGTERM_PENDING.store(true, Ordering::SeqCst);
 }
 
+#[cfg(unix)]
+extern "C" fn bg_sigterm_forward(sig: libc::c_int) {
+    // SAFETY: `signal`, `kill`, and `_exit` are async-signal-safe per POSIX.1-2008.
+    // Sending to process group `0` (set via `setpgid(0, 0)` in `spawn_background`)
+    // ensures child processes like `dd` or `openssl` do not outlive the killed job.
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        libc::kill(0, sig);
+        libc::_exit(128 + sig);
+    }
+}
+
 /// Callback type for invoking generated shell functions by name from the runtime.
 pub type FnDispatcher =
     fn(&mut ShellState, &str, &[&str]) -> Result<Option<i32>, Box<dyn std::error::Error>>;
 
-/// Snapshot of scalar, array, and nameref variables for subshell isolation.
+/// Snapshot of scalar, array, nameref, and integer-attribute variables for subshell isolation.
 pub type VarsSnapshot = (
     HashMap<String, String>,
     HashMap<String, Vec<String>>,
     HashMap<String, String>,
+    HashSet<String>,
 );
+
+#[derive(Debug, Clone)]
+struct LocalSavedVar {
+    var: Option<String>,
+    array: Option<Vec<String>>,
+    assoc: Option<Vec<(String, String)>>,
+    is_int: bool,
+    ifs: Option<Option<String>>,
+}
 
 /// Errors returned by `bash2rust-runtime` helpers.
 #[derive(Debug, Error)]
@@ -142,6 +164,23 @@ pub struct StdinState {
     pipe: Option<std::sync::Arc<std::sync::Mutex<io::PipeReader>>>,
 }
 
+#[derive(Debug, Default)]
+struct ProcSubstCleanup(Vec<std::path::PathBuf>);
+
+impl Clone for ProcSubstCleanup {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl Drop for ProcSubstCleanup {
+    fn drop(&mut self) {
+        for path in self.0.drain(..) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 /// Tracks mutable shell execution state (`$?`, `set -euo pipefail`, `IFS`, global vars/arrays, capture stack) in generated binaries.
 #[derive(Debug, Clone)]
 pub struct ShellState {
@@ -159,6 +198,8 @@ pub struct ShellState {
     pub arrays: HashMap<String, Vec<String>>,
     pub assoc_arrays: HashMap<String, Vec<(String, String)>>,
     pub namerefs: HashMap<String, String>,
+    pub int_vars: HashSet<String>,
+    local_scopes: Vec<HashMap<String, LocalSavedVar>>,
     pub registered_functions: Vec<String>,
     pub source_stack: Vec<std::path::PathBuf>,
     pub sourced_functions: HashMap<String, Vec<String>>,
@@ -176,6 +217,11 @@ pub struct ShellState {
     pub int_trap: Option<String>,
     pub term_trap: Option<String>,
     pub err_trap: Option<String>,
+    pub last_bg_pid: Option<u32>,
+    bg_pids: HashSet<u32>,
+    bg_statuses: HashMap<u32, i32>,
+    proc_subst_files: ProcSubstCleanup,
+    proc_subst_seq: u64,
     start_instant: Instant,
     seconds_offset: i64,
     random_state: Cell<u64>,
@@ -188,6 +234,30 @@ impl Default for ShellState {
             .wrapping_add(1442695040888963407);
         let mut vars = HashMap::new();
         vars.insert("IFS".to_owned(), " \t\n".to_owned());
+        let mut arrays = HashMap::new();
+        let argv0 = std::env::args().next().unwrap_or_default();
+        arrays.insert("BASH_SOURCE".to_owned(), vec![argv0.clone()]);
+        vars.insert("BASH_SOURCE".to_owned(), argv0);
+        let init_pwd = std::env::var("PWD")
+            .ok()
+            .filter(|p| {
+                let cwd = std::env::current_dir().ok();
+                cwd.is_some_and(|c| std::fs::canonicalize(p).ok() == std::fs::canonicalize(c).ok())
+            })
+            .or_else(|| {
+                std::env::current_dir()
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned())
+            });
+        if let Some(pwd) = init_pwd {
+            unsafe {
+                std::env::set_var("PWD", &pwd);
+            }
+            vars.insert("PWD".to_owned(), pwd);
+        }
+        if let Ok(oldpwd) = std::env::var("OLDPWD") {
+            vars.insert("OLDPWD".to_owned(), oldpwd);
+        }
         Self {
             last_status: 0,
             errexit: false,
@@ -200,9 +270,11 @@ impl Default for ShellState {
             shopt_extdebug: false,
             ifs: Some(" \t\n".to_owned()),
             vars,
-            arrays: HashMap::new(),
+            arrays,
             assoc_arrays: HashMap::new(),
             namerefs: HashMap::new(),
+            int_vars: HashSet::new(),
+            local_scopes: Vec::new(),
             registered_functions: Vec::new(),
             source_stack: Vec::new(),
             sourced_functions: HashMap::new(),
@@ -220,6 +292,11 @@ impl Default for ShellState {
             int_trap: None,
             term_trap: None,
             err_trap: None,
+            last_bg_pid: None,
+            bg_pids: HashSet::new(),
+            bg_statuses: HashMap::new(),
+            proc_subst_files: ProcSubstCleanup::default(),
+            proc_subst_seq: 0,
             start_instant: Instant::now(),
             seconds_offset: 0,
             random_state: Cell::new(seed),
@@ -288,6 +365,17 @@ impl ShellState {
         }
     }
 
+    /// Appends `suffix` to an associative array entry.
+    pub fn append_assoc_elem(&mut self, name: &str, key: String, suffix: &str) {
+        let target = self.resolve_nameref(name).to_owned();
+        let entries = self.assoc_arrays.entry(target).or_default();
+        if let Some(existing) = entries.iter_mut().find(|(k, _)| k == &key) {
+            existing.1.push_str(suffix);
+        } else {
+            entries.push((key, suffix.to_owned()));
+        }
+    }
+
     /// Gets an associative array entry.
     pub fn get_assoc_elem(&self, name: &str, key: &str) -> &str {
         let target = self.resolve_nameref(name);
@@ -316,11 +404,13 @@ impl ShellState {
     pub fn push_func(&mut self, name: &str) {
         self.func_stack.push(name.to_owned());
         self.argv_counts.push(0);
+        self.local_scopes.push(HashMap::new());
     }
 
     /// Pushes a function name and its arguments (for `shopt -s extdebug` `BASH_ARGV`).
     pub fn push_func_with_args(&mut self, name: &str, args: &[&str]) {
         self.func_stack.push(name.to_owned());
+        self.local_scopes.push(HashMap::new());
         if self.shopt_extdebug {
             let count = args.len();
             self.argv_counts.push(count);
@@ -344,11 +434,48 @@ impl ShellState {
                 }
             }
         }
+        if let Some(saved_frame) = self.local_scopes.pop() {
+            for (name, saved) in saved_frame {
+                match saved.var {
+                    Some(v) => {
+                        self.vars.insert(name.clone(), v);
+                    }
+                    None => {
+                        self.vars.remove(&name);
+                    }
+                }
+                match saved.array {
+                    Some(a) => {
+                        self.arrays.insert(name.clone(), a);
+                    }
+                    None => {
+                        self.arrays.remove(&name);
+                    }
+                }
+                match saved.assoc {
+                    Some(m) => {
+                        self.assoc_arrays.insert(name.clone(), m);
+                    }
+                    None => {
+                        self.assoc_arrays.remove(&name);
+                    }
+                }
+                if saved.is_int {
+                    self.int_vars.insert(name);
+                } else {
+                    self.int_vars.remove(&name);
+                }
+                if let Some(prev_ifs) = saved.ifs {
+                    self.ifs = prev_ifs;
+                }
+            }
+        }
     }
 
     /// Evaluates `[[ text =~ pattern ]]` and updates `BASH_REMATCH`.
     pub fn test_regex_match(&mut self, text: &str, pattern: &str) -> bool {
-        match regex::Regex::new(pattern) {
+        let normalized = normalize_posix_ere(pattern);
+        match regex::Regex::new(&normalized) {
             Ok(re) => {
                 if let Some(caps) = re.captures(text) {
                     let mut items = Vec::with_capacity(caps.len());
@@ -372,20 +499,34 @@ impl ShellState {
         }
     }
 
-    /// Snapshot of scalar, array, and nameref shell variables for subshell isolation.
+    /// Evaluates Bash `[[ text =~ "quoted_needle" ]]` literal substring match and updates `BASH_REMATCH`.
+    pub fn test_str_contains(&mut self, text: &str, needle: &str) -> bool {
+        if text.contains(needle) {
+            self.arrays
+                .insert("BASH_REMATCH".to_owned(), vec![needle.to_owned()]);
+            true
+        } else {
+            self.arrays.remove("BASH_REMATCH");
+            false
+        }
+    }
+
+    /// Snapshot of scalar, array, nameref, and integer-attribute shell variables for subshell isolation.
     pub fn vars_snapshot(&self) -> VarsSnapshot {
         (
             self.vars.clone(),
             self.arrays.clone(),
             self.namerefs.clone(),
+            self.int_vars.clone(),
         )
     }
 
-    /// Restores scalar, array, and nameref shell variables after a subshell finishes.
+    /// Restores scalar, array, nameref, and integer-attribute shell variables after a subshell finishes.
     pub fn restore_vars(&mut self, snap: VarsSnapshot) {
         self.vars = snap.0;
         self.arrays = snap.1;
         self.namerefs = snap.2;
+        self.int_vars = snap.3;
     }
 
     /// Returns `true` if any namerefs (`declare -n` / `local -n`) are currently active.
@@ -505,10 +646,15 @@ impl ShellState {
         self.last_status.to_string()
     }
 
-    /// Sets a global shell variable.
+    /// Sets a global shell variable (evaluating arithmetically if it has the `-i` integer attribute).
     pub fn set_var(&mut self, name: &str, val: impl Into<String>) {
         let target = self.resolve_nameref(name).to_owned();
-        let val = val.into();
+        let raw_val = val.into();
+        let val = if self.int_vars.contains(&target) {
+            self.eval_arith(&raw_val).to_string()
+        } else {
+            raw_val
+        };
         if target == "SECONDS" {
             self.seconds_offset = val.trim().parse::<i64>().unwrap_or(0);
             self.start_instant = Instant::now();
@@ -523,6 +669,82 @@ impl ShellState {
             self.ifs = Some(val.clone());
         }
         self.vars.insert(target, val);
+    }
+
+    /// Evaluates `val` arithmetically if `name` has the `-i` integer attribute, updates `__shell`, and returns the stored value.
+    pub fn set_var_eval(&mut self, name: &str, val: String) -> String {
+        self.set_var(name, val);
+        self.get_var(name).unwrap_or("").to_owned()
+    }
+
+    /// Snapshots `name` in the active function's `local` scope frame, then sets it with `-i` evaluation.
+    pub fn set_local_var_eval(&mut self, name: &str, val: String) -> String {
+        self.snapshot_local_binding(name);
+        self.set_var_eval(name, val)
+    }
+
+    /// Snapshots `name` in the active function's `local` scope frame, clears `-i`, then sets `name`.
+    pub fn set_local_var(&mut self, name: &str, val: impl Into<String>) {
+        self.snapshot_local_binding(name);
+        self.int_vars.remove(name);
+        self.set_var(name, val);
+    }
+
+    /// Snapshots `name` in the active function's `local` scope frame, then sets the array `name`.
+    pub fn set_local_array(&mut self, name: &str, items: Vec<String>) {
+        self.snapshot_local_binding(name);
+        self.set_array(name, items);
+    }
+
+    /// Returns a cleanup mark for temporary `<(cmd)` process-substitution files.
+    pub fn proc_subst_mark(&self) -> usize {
+        self.proc_subst_files.0.len()
+    }
+
+    /// Writes `bytes` to a temporary file for a `<(cmd)` argument and tracks it for cleanup.
+    pub fn create_proc_subst_file(&mut self, bytes: &[u8]) -> RuntimeResult<String> {
+        let seq = self.proc_subst_seq;
+        self.proc_subst_seq = self.proc_subst_seq.wrapping_add(1);
+        let path = std::env::temp_dir().join(format!("b2r_ps_{}_{}", std::process::id(), seq));
+        fs::write(&path, bytes).map_err(|source| RuntimeError::Io {
+            program: path.to_string_lossy().into_owned(),
+            source,
+        })?;
+        let path_str = path.to_string_lossy().into_owned();
+        self.proc_subst_files.0.push(path);
+        Ok(path_str)
+    }
+
+    /// Removes temporary `<(cmd)` files created since `mark`.
+    pub fn cleanup_proc_subst(&mut self, mark: usize) {
+        if mark < self.proc_subst_files.0.len() {
+            for path in self.proc_subst_files.0.drain(mark..) {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+
+    /// Appends `suffix` (string or integer arithmetic if `name` has `-i`), updates `__shell`, and returns the stored value.
+    pub fn append_var_eval(&mut self, name: &str, cur: &str, suffix: &str) -> String {
+        let target = self.resolve_nameref(name).to_owned();
+        let next = if self.int_vars.contains(&target) {
+            let cur_i = self.eval_arith(cur);
+            let rhs_i = self.eval_arith(suffix);
+            cur_i.wrapping_add(rhs_i).to_string()
+        } else {
+            format!("{cur}{suffix}")
+        };
+        if target == "IFS" {
+            self.ifs = Some(next.clone());
+        }
+        self.vars.insert(target, next.clone());
+        next
+    }
+
+    /// Snapshots `name` in the active function's `local` scope frame, then appends with `-i` evaluation.
+    pub fn append_local_var_eval(&mut self, name: &str, cur: &str, suffix: &str) -> String {
+        self.snapshot_local_binding(name);
+        self.append_var_eval(name, cur, suffix)
     }
 
     /// Gets a global shell variable if set.
@@ -612,6 +834,8 @@ impl ShellState {
             }
             "LINENO" => Some(line.to_string()),
             "_" => Some(self.last_arg.clone()),
+            "$" => Some(std::process::id().to_string()),
+            "!" => Some(self.last_bg_pid.map_or_else(String::new, |p| p.to_string())),
             "BASH" => Some("/bin/bash".to_owned()),
             "BASH_VERSION" => Some("5.3.20(1)-release".to_owned()),
             "HOSTTYPE" => Some(std::env::consts::ARCH.to_owned()),
@@ -644,6 +868,9 @@ impl ShellState {
         if let Some(v) = self.vars.get(target) {
             return v.clone();
         }
+        if let Some(arr) = self.arrays.get(target) {
+            return arr.first().cloned().unwrap_or_default();
+        }
         if matches!(
             target,
             "_" | "RANDOM"
@@ -653,6 +880,8 @@ impl ShellState {
                 | "BASH_VERSION"
                 | "HOSTTYPE"
                 | "FUNCNAME"
+                | "$"
+                | "!"
         ) {
             if let Some(v) = self.resolve_special_var(target, line) {
                 return v;
@@ -667,9 +896,20 @@ impl ShellState {
         self.get_env_checked(target, source, line)
     }
 
-    /// Appends `suffix` to a global shell variable.
+    /// Appends `suffix` to a global shell variable (or adds arithmetically if it has the `-i` attribute).
     pub fn append_var(&mut self, name: &str, suffix: &str) {
         let target = self.resolve_nameref(name).to_owned();
+        if self.int_vars.contains(&target) {
+            let cur_str = self.vars.get(&target).cloned().unwrap_or_default();
+            let cur_i = self.eval_arith(&cur_str);
+            let rhs_i = self.eval_arith(suffix);
+            let next = cur_i.wrapping_add(rhs_i).to_string();
+            if target == "IFS" {
+                self.ifs = Some(next.clone());
+            }
+            self.vars.insert(target, next);
+            return;
+        }
         let entry = self.vars.entry(target.clone()).or_default();
         entry.push_str(suffix);
         if target == "IFS" {
@@ -685,6 +925,7 @@ impl ShellState {
         }
         self.vars.remove(&target);
         self.arrays.remove(&target);
+        self.int_vars.remove(&target);
     }
 
     /// Sets a global shell array.
@@ -741,11 +982,43 @@ impl ShellState {
     /// Sets an element of a global shell array, growing with empty strings if needed.
     pub fn set_array_elem(&mut self, name: &str, idx: usize, val: impl Into<String>) {
         let target = self.resolve_nameref(name).to_owned();
+        let raw_val = val.into();
+        let val = if self.int_vars.contains(&target) {
+            self.eval_arith(&raw_val).to_string()
+        } else {
+            raw_val
+        };
         let arr = self.arrays.entry(target).or_default();
         if idx >= arr.len() {
             arr.resize(idx + 1, String::new());
         }
-        arr[idx] = val.into();
+        arr[idx] = val;
+    }
+
+    /// Appends `suffix` to an indexed array element `arr[idx]+="..."`.
+    pub fn append_array_elem(&mut self, name: &str, idx: usize, suffix: &str) {
+        let target = self.resolve_nameref(name).to_owned();
+        if self.int_vars.contains(&target) {
+            let cur = self
+                .arrays
+                .get(&target)
+                .and_then(|arr| arr.get(idx))
+                .cloned()
+                .unwrap_or_default();
+            let cur_i = self.eval_arith(&cur);
+            let rhs_i = self.eval_arith(suffix);
+            let arr = self.arrays.entry(target).or_default();
+            if idx >= arr.len() {
+                arr.resize(idx + 1, String::new());
+            }
+            arr[idx] = cur_i.wrapping_add(rhs_i).to_string();
+        } else {
+            let arr = self.arrays.entry(target).or_default();
+            if idx >= arr.len() {
+                arr.resize(idx + 1, String::new());
+            }
+            arr[idx].push_str(suffix);
+        }
     }
 
     /// Appends items to a global shell array.
@@ -1021,6 +1294,13 @@ impl ShellState {
                     RedirectMode::InputBytes(bytes) => {
                         self.push_stdin_override(bytes.to_vec());
                     }
+                    RedirectMode::DupInput { target_fd } if target_fd >= 3 => {
+                        if let Ok(mut f) = dup_fd_to_file(target_fd) {
+                            let mut bytes = Vec::new();
+                            let _ = io::Read::read_to_end(&mut f, &mut bytes);
+                            self.push_stdin_override(bytes);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1081,6 +1361,7 @@ impl ShellState {
             Stdout,
             Stderr,
             File(&'a str),
+            Fd(u32),
         }
 
         let mut fd1_dest = Dest::Stdout;
@@ -1100,6 +1381,9 @@ impl ShellState {
                 | (1, RedirectMode::DupOutput { target_fd: 2 }) => {
                     fd1_dest = fd2_dest;
                 }
+                (1, RedirectMode::DupOutput { target_fd }) if target_fd >= 3 => {
+                    fd1_dest = Dest::Fd(target_fd);
+                }
                 (2, RedirectMode::OutputTruncate(path)) => {
                     if path != "/dev/null" {
                         let _ = open_output_truncate(path)?;
@@ -1112,6 +1396,9 @@ impl ShellState {
                 (2, RedirectMode::DupOutput { target_fd: 1 }) => {
                     fd2_dest = fd1_dest;
                 }
+                (2, RedirectMode::DupOutput { target_fd }) if target_fd >= 3 => {
+                    fd2_dest = Dest::Fd(target_fd);
+                }
                 _ => {}
             }
         }
@@ -1121,6 +1408,7 @@ impl ShellState {
                 Dest::Stdout => shell.route_captured_stream_bytes(bytes, true, None),
                 Dest::Stderr => shell.route_captured_stream_bytes(bytes, false, None),
                 Dest::File(path) => shell.route_captured_stream_bytes(bytes, false, Some(path)),
+                Dest::Fd(fd) => write_all_to_fd(fd, bytes),
             }
         };
         route_one(self, stdout_captured, fd1_dest)?;
@@ -1206,6 +1494,7 @@ impl ShellState {
         env: &[(&str, &str)],
         redirects: &[RedirectSpec<'_>],
     ) -> RuntimeResult<i32> {
+        self.reap_finished_bg_jobs();
         let next_last_arg = args.last().copied().unwrap_or(program).to_owned();
         if let Some(rc) = self.try_run_builtin(program, args, env, redirects)? {
             self.last_arg = next_last_arg;
@@ -1221,16 +1510,18 @@ impl ShellState {
         self.last_arg = next_last_arg;
 
         let has_fd0_redir = redirects.iter().any(|r| r.fd == 0);
-        let mut stdin_data = self.stdin_override.take();
+        let mut stdin_data = if has_fd0_redir {
+            None
+        } else {
+            self.stdin_override.take()
+        };
         let pipe_stdin = if !has_fd0_redir && stdin_data.is_none() {
             self.clone_stdin_pipe()?
         } else {
             None
         };
-        let capture_stdout =
-            !self.stdout_capture_stack.is_empty() && !redirects.iter().any(|r| r.fd == 1);
-        let capture_stderr =
-            !self.stderr_capture_stack.is_empty() && !redirects.iter().any(|r| r.fd == 2);
+        let capture_stdout = !self.stdout_capture_stack.is_empty();
+        let capture_stderr = !self.stderr_capture_stack.is_empty();
 
         if stdin_data.is_none() && pipe_stdin.is_none() && !capture_stdout && !capture_stderr {
             let resolved_prog;
@@ -1265,122 +1556,70 @@ impl ShellState {
             cmd.env(k, v);
         }
 
-        if stdin_data.is_some() {
+        let prepared = resolve_command_redirects(&mut cmd, program, redirects)?;
+        if prepared.stdin_redirected {
+            stdin_data = prepared.stdin_bytes.map(<[u8]>::to_vec);
+        } else if stdin_data.is_some() {
             cmd.stdin(Stdio::piped());
         } else if let Some(reader) = pipe_stdin {
             cmd.stdin(Stdio::from(reader));
         }
-        if capture_stdout {
-            cmd.stdout(Stdio::piped());
-        }
-        if capture_stderr {
-            cmd.stderr(Stdio::piped());
-        }
 
-        let mut stdout_file: Option<File> = None;
-        let mut stderr_file: Option<File> = None;
-        let mut dup_1_to_2 = false;
-        let mut dup_2_to_1 = false;
+        let mut route_stdout_to_stdout_cap = false;
+        let mut route_stdout_to_stderr_cap = false;
+        let mut route_stdout_to_parent_stderr = false;
+        let mut route_stderr_to_stdout_cap = false;
+        let mut route_stderr_to_stderr_cap = false;
+        let mut route_stderr_to_parent_stdout = false;
 
-        for redir in redirects {
-            match redir.mode {
-                RedirectMode::Input(path) if redir.fd == 0 => {
-                    stdin_data = None;
-                    let f = File::open(path).map_err(|source| RuntimeError::Io {
+        match prepared.fd1 {
+            ResolvedStream::Opened(idx) => {
+                let clone = prepared.files[idx]
+                    .try_clone()
+                    .map_err(|source| RuntimeError::Io {
                         program: program.to_owned(),
                         source,
                     })?;
-                    cmd.stdin(Stdio::from(f));
-                }
-                RedirectMode::InputBytes(bytes) if redir.fd == 0 => {
-                    stdin_data = Some(bytes.to_vec());
-                    cmd.stdin(Stdio::piped());
-                }
-                RedirectMode::OutputTruncate(path) => {
-                    let f = open_output_truncate(path)?;
-                    if redir.fd == 2 {
-                        let clone = f.try_clone().map_err(|source| RuntimeError::Io {
-                            program: program.to_owned(),
-                            source,
-                        })?;
-                        stderr_file = Some(clone);
-                        cmd.stderr(Stdio::from(f));
-                    } else {
-                        let clone = f.try_clone().map_err(|source| RuntimeError::Io {
-                            program: program.to_owned(),
-                            source,
-                        })?;
-                        stdout_file = Some(clone);
-                        cmd.stdout(Stdio::from(f));
-                    }
-                }
-                RedirectMode::OutputAppend(path) => {
-                    let f = OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(path)
-                        .map_err(|source| RuntimeError::Io {
-                            program: program.to_owned(),
-                            source,
-                        })?;
-                    if redir.fd == 2 {
-                        let clone = f.try_clone().map_err(|source| RuntimeError::Io {
-                            program: program.to_owned(),
-                            source,
-                        })?;
-                        stderr_file = Some(clone);
-                        cmd.stderr(Stdio::from(f));
-                    } else {
-                        let clone = f.try_clone().map_err(|source| RuntimeError::Io {
-                            program: program.to_owned(),
-                            source,
-                        })?;
-                        stdout_file = Some(clone);
-                        cmd.stdout(Stdio::from(f));
-                    }
-                }
-                RedirectMode::DupOutput { target_fd } => {
-                    if redir.fd == 2 && target_fd == 1 {
-                        dup_2_to_1 = true;
-                    } else if redir.fd == 1 && target_fd == 2 {
-                        dup_1_to_2 = true;
-                    }
-                }
-                RedirectMode::DupStdoutToStderr => {
-                    dup_1_to_2 = true;
-                }
-                RedirectMode::Input(_)
-                | RedirectMode::InputBytes(_)
-                | RedirectMode::ReadWriteProcSubst
-                | RedirectMode::CloseFd => {}
-            }
-        }
-
-        if dup_2_to_1 {
-            if let Some(ref f) = stdout_file {
-                let clone = f.try_clone().map_err(|source| RuntimeError::Io {
-                    program: program.to_owned(),
-                    source,
-                })?;
-                cmd.stderr(Stdio::from(clone));
-            } else if capture_stdout {
-                cmd.stderr(Stdio::piped());
-            }
-        }
-        if dup_1_to_2 {
-            if let Some(ref f) = stderr_file {
-                let clone = f.try_clone().map_err(|source| RuntimeError::Io {
-                    program: program.to_owned(),
-                    source,
-                })?;
                 cmd.stdout(Stdio::from(clone));
-            } else {
-                let (reader, writer) = io::pipe().map_err(|source| RuntimeError::Io {
-                    program: program.to_owned(),
-                    source,
-                })?;
-                cmd.stdout(Stdio::from(writer));
-                drop(reader);
+            }
+            ResolvedStream::ParentStdout => {
+                if capture_stdout {
+                    cmd.stdout(Stdio::piped());
+                    route_stdout_to_stdout_cap = true;
+                }
+            }
+            ResolvedStream::ParentStderr => {
+                cmd.stdout(Stdio::piped());
+                if capture_stderr {
+                    route_stdout_to_stderr_cap = true;
+                } else {
+                    route_stdout_to_parent_stderr = true;
+                }
+            }
+        }
+        match prepared.fd2 {
+            ResolvedStream::Opened(idx) => {
+                let clone = prepared.files[idx]
+                    .try_clone()
+                    .map_err(|source| RuntimeError::Io {
+                        program: program.to_owned(),
+                        source,
+                    })?;
+                cmd.stderr(Stdio::from(clone));
+            }
+            ResolvedStream::ParentStderr => {
+                if capture_stderr {
+                    cmd.stderr(Stdio::piped());
+                    route_stderr_to_stderr_cap = true;
+                }
+            }
+            ResolvedStream::ParentStdout => {
+                cmd.stderr(Stdio::piped());
+                if capture_stdout {
+                    route_stderr_to_stdout_cap = true;
+                } else {
+                    route_stderr_to_parent_stdout = true;
+                }
             }
         }
 
@@ -1407,18 +1646,27 @@ impl ShellState {
         if let Some(h) = writer_handle {
             let _ = h.join();
         }
-        if capture_stdout {
+        if route_stdout_to_stdout_cap {
             if let Some(top) = self.stdout_capture_stack.last_mut() {
                 top.extend_from_slice(&output.stdout);
-                if dup_2_to_1 && stdout_file.is_none() {
-                    top.extend_from_slice(&output.stderr);
-                }
             }
+        } else if route_stdout_to_stderr_cap {
+            if let Some(top) = self.stderr_capture_stack.last_mut() {
+                top.extend_from_slice(&output.stdout);
+            }
+        } else if route_stdout_to_parent_stderr && !output.stdout.is_empty() {
+            let _ = io::stderr().write_all(&output.stdout);
         }
-        if capture_stderr && !(dup_2_to_1 && capture_stdout && stdout_file.is_none()) {
+        if route_stderr_to_stdout_cap {
+            if let Some(top) = self.stdout_capture_stack.last_mut() {
+                top.extend_from_slice(&output.stderr);
+            }
+        } else if route_stderr_to_stderr_cap {
             if let Some(top) = self.stderr_capture_stack.last_mut() {
                 top.extend_from_slice(&output.stderr);
             }
+        } else if route_stderr_to_parent_stdout && !output.stderr.is_empty() {
+            let _ = io::stdout().write_all(&output.stderr);
         }
         let rc = Self::exit_code_from_status(&output.status);
         self.set_status(rc);
@@ -1432,11 +1680,14 @@ impl ShellState {
         stages: &[(&str, &[&str])],
         pipefail: bool,
     ) -> RuntimeResult<i32> {
+        self.reap_finished_bg_jobs();
         let stdin_data = self.stdin_override.take();
         let has_pipe = self.stdin_pipe.is_some();
         let capture_stdout = !self.stdout_capture_stack.is_empty();
 
-        if stdin_data.is_none() && !has_pipe && !capture_stdout {
+        let has_builtin = stages.iter().any(|(prog, _)| is_shell_builtin(prog));
+
+        if stdin_data.is_none() && !has_pipe && !capture_stdout && !has_builtin {
             let rc = run_pipeline_inherit_status(stages, pipefail)?;
             return Ok(self.set_status(rc));
         }
@@ -1567,6 +1818,14 @@ impl ShellState {
         text: &str,
         redirects: &[RedirectSpec<'_>],
     ) -> RuntimeResult<()> {
+        self.emit_builtin_output_bytes(text.as_bytes(), redirects)
+    }
+
+    fn emit_builtin_output_bytes(
+        &mut self,
+        bytes: &[u8],
+        redirects: &[RedirectSpec<'_>],
+    ) -> RuntimeResult<()> {
         let mut fd1_mode: Option<RedirectMode<'_>> = None;
         for spec in redirects {
             if spec.fd == 1 {
@@ -1575,7 +1834,7 @@ impl ShellState {
         }
         match fd1_mode {
             Some(RedirectMode::OutputTruncate(path)) => {
-                fs::write(path, text.as_bytes()).map_err(|source| RuntimeError::Io {
+                fs::write(path, bytes).map_err(|source| RuntimeError::Io {
                     program: path.to_owned(),
                     source,
                 })?;
@@ -1589,22 +1848,30 @@ impl ShellState {
                         program: path.to_owned(),
                         source,
                     })?;
-                f.write_all(text.as_bytes())
-                    .map_err(|source| RuntimeError::Io {
-                        program: path.to_owned(),
-                        source,
-                    })?;
+                f.write_all(bytes).map_err(|source| RuntimeError::Io {
+                    program: path.to_owned(),
+                    source,
+                })?;
             }
-            Some(RedirectMode::DupStdoutToStderr) => {
-                eprint!("{text}");
-                let _ = io::stderr().flush();
+            Some(RedirectMode::DupStdoutToStderr | RedirectMode::DupOutput { target_fd: 2 }) => {
+                if let Some(top) = self.stderr_capture_stack.last_mut() {
+                    top.extend_from_slice(bytes);
+                } else {
+                    let mut stderr = io::stderr().lock();
+                    let _ = stderr.write_all(bytes);
+                    let _ = stderr.flush();
+                }
+            }
+            Some(RedirectMode::DupOutput { target_fd }) if target_fd >= 3 => {
+                write_all_to_fd(target_fd, bytes)?;
             }
             _ => {
                 if let Some(top) = self.stdout_capture_stack.last_mut() {
-                    top.extend_from_slice(text.as_bytes());
-                } else if !text.is_empty() {
-                    print!("{text}");
-                    let _ = io::stdout().flush();
+                    top.extend_from_slice(bytes);
+                } else if !bytes.is_empty() {
+                    let mut stdout = io::stdout().lock();
+                    let _ = stdout.write_all(bytes);
+                    let _ = stdout.flush();
                 }
             }
         }
@@ -1682,6 +1949,7 @@ impl ShellState {
                 Ok(Some(1))
             }
             "umask" => Ok(Some(self.builtin_umask(args, redirects)?)),
+            "kill" => Ok(Some(self.builtin_kill(args, redirects)?)),
             "cd" => Ok(Some(self.builtin_cd(args, redirects)?)),
             "pwd" => {
                 let cwd = std::env::current_dir().map_err(|source| RuntimeError::Io {
@@ -1831,14 +2099,448 @@ impl ShellState {
                 self.apply_captured_redirects(&captured, redirects)?;
                 Ok(Some(rc))
             }
-            "hash" | "ulimit" | "enable" | "wait" | "jobs" | "times" | "dirs" | "shift"
-            | "break" | "continue" | "exec" | "pushd" | "popd" | "getopts" | "alias"
-            | "unalias" | "bg" | "fg" | "disown" => {
+            "wait" => {
+                let rc = self.builtin_wait(args, redirects)?;
+                Ok(Some(rc))
+            }
+            "exec" => {
+                let rc = self.builtin_exec(args, redirects)?;
+                Ok(Some(rc))
+            }
+            "hash" | "ulimit" | "enable" | "jobs" | "times" | "dirs" | "shift" | "break"
+            | "continue" | "pushd" | "popd" | "getopts" | "alias" | "unalias" | "bg" | "fg"
+            | "disown" => {
                 self.emit_builtin_output("", redirects)?;
                 Ok(Some(0))
             }
             _ => Ok(None),
         }
+    }
+
+    fn reap_finished_bg_jobs(&mut self) {
+        #[cfg(unix)]
+        if !self.bg_pids.is_empty() {
+            let tracked: Vec<u32> = self.bg_pids.iter().copied().collect();
+            for pid in tracked {
+                let mut st: libc::c_int = 0;
+                // SAFETY: `waitpid` with `WNOHANG` on an owned background pid is safe.
+                let rc = unsafe { libc::waitpid(pid as libc::pid_t, &mut st, libc::WNOHANG) };
+                if rc > 0 {
+                    self.bg_pids.remove(&pid);
+                    self.bg_statuses.insert(pid, decode_wait_status(st));
+                }
+            }
+        }
+    }
+
+    /// Executes `f` asynchronously in a child background process (`&`), recording `$!`.
+    pub fn spawn_background<F>(&mut self, f: F) -> RuntimeResult<i32>
+    where
+        F: FnOnce(&mut ShellState) -> Result<(), Box<dyn std::error::Error>>,
+    {
+        #[cfg(unix)]
+        {
+            self.reap_finished_bg_jobs();
+
+            let _ = io::stdout().flush();
+            let _ = io::stderr().flush();
+            // SAFETY: `fflush(NULL)` flushes open C stdio buffers before `fork()`.
+            unsafe {
+                libc::fflush(std::ptr::null_mut());
+            }
+
+            // SAFETY: `fork()` creates a child process inheriting the shell state snapshot.
+            let pid = unsafe { libc::fork() };
+            if pid < 0 {
+                return Err(RuntimeError::Io {
+                    program: "fork".to_owned(),
+                    source: io::Error::last_os_error(),
+                });
+            }
+            if pid == 0 {
+                // Isolate the background child into its own process group so signals
+                // terminate descendants (`dd`, `openssl`, pipelines) without orphans,
+                // and clear inherited parent traps/handlers so SIGTERM never runs parent cleanup.
+                // SAFETY: `setpgid` and `signal` in the forked child before running `f`.
+                unsafe {
+                    libc::setpgid(0, 0);
+                    libc::signal(libc::SIGINT, libc::SIG_IGN);
+                    libc::signal(libc::SIGQUIT, libc::SIG_IGN);
+                    libc::signal(libc::SIGTERM, bg_sigterm_forward as *const () as usize);
+                }
+                SIGINT_PENDING.store(false, Ordering::SeqCst);
+                SIGTERM_PENDING.store(false, Ordering::SeqCst);
+                self.subshell_depth += 1;
+                self.exit_trap = None;
+                self.int_trap = None;
+                self.term_trap = None;
+                self.err_trap = None;
+                self.last_bg_pid = None;
+                self.bg_pids.clear();
+                self.bg_statuses.clear();
+                let rc = match f(self) {
+                    Ok(()) => self.last_status,
+                    Err(err) => {
+                        let _ = writeln!(io::stderr(), "Error: {err}");
+                        1
+                    }
+                };
+                let _ = io::stdout().flush();
+                let _ = io::stderr().flush();
+                // SAFETY: `_exit` terminates the forked child without parent atexit handlers.
+                unsafe { libc::_exit(rc) };
+            }
+
+            // SAFETY: Best-effort `setpgid` in parent to eliminate child race before `kill`.
+            unsafe {
+                libc::setpgid(pid, pid);
+            }
+            let pid_u32 = pid as u32;
+            self.last_bg_pid = Some(pid_u32);
+            self.bg_pids.insert(pid_u32);
+            self.set_status(0);
+            Ok(0)
+        }
+        #[cfg(not(unix))]
+        {
+            let rc = match f(self) {
+                Ok(()) => self.last_status,
+                Err(_) => 1,
+            };
+            self.set_status(rc);
+            Ok(0)
+        }
+    }
+
+    fn builtin_wait(
+        &mut self,
+        args: &[&str],
+        redirects: &[RedirectSpec<'_>],
+    ) -> RuntimeResult<i32> {
+        let mut rc = 0i32;
+        #[cfg(unix)]
+        if args.is_empty() {
+            let tracked: Vec<u32> = self.bg_pids.iter().copied().collect();
+            for pid in tracked {
+                let mut st: libc::c_int = 0;
+                // SAFETY: `waitpid` waits on a background child created by `fork()`.
+                let w = unsafe { libc::waitpid(pid as libc::pid_t, &mut st, 0) };
+                if w > 0 {
+                    self.bg_pids.remove(&pid);
+                }
+            }
+            self.bg_statuses.clear();
+        } else {
+            for &arg in args {
+                if arg == "-n" || arg == "-f" || arg == "--" {
+                    continue;
+                }
+                let Ok(pid) = arg.parse::<u32>() else {
+                    rc = 127;
+                    continue;
+                };
+                if let Some(code) = self.bg_statuses.remove(&pid) {
+                    self.bg_pids.remove(&pid);
+                    rc = code;
+                    continue;
+                }
+                let mut st: libc::c_int = 0;
+                // SAFETY: `waitpid` on the specified pid returns its exit status or ECHILD.
+                let w = unsafe { libc::waitpid(pid as libc::pid_t, &mut st, 0) };
+                if w > 0 {
+                    self.bg_pids.remove(&pid);
+                    rc = decode_wait_status(st);
+                } else {
+                    self.bg_pids.remove(&pid);
+                    rc = 127;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = args;
+
+        self.emit_builtin_output("", redirects)?;
+        Ok(rc)
+    }
+
+    fn builtin_exec(
+        &mut self,
+        args: &[&str],
+        redirects: &[RedirectSpec<'_>],
+    ) -> RuntimeResult<i32> {
+        if !args.is_empty() {
+            self.emit_builtin_output("", redirects)?;
+            return Ok(0);
+        }
+        #[cfg(unix)]
+        for spec in redirects {
+            match spec.mode {
+                RedirectMode::CloseFd if spec.fd >= 3 => {
+                    // SAFETY: Closing an explicit high file descriptor >= 3.
+                    unsafe {
+                        libc::close(spec.fd as libc::c_int);
+                    }
+                }
+                RedirectMode::ReadWrite(path) | RedirectMode::Input(path) if spec.fd >= 3 => {
+                    let res = if matches!(spec.mode, RedirectMode::ReadWrite(_)) {
+                        open_redirect_read_write(path)
+                    } else if let Some(net_res) = open_dev_net_file(path) {
+                        net_res.map_err(|source| RuntimeError::Io {
+                            program: path.to_owned(),
+                            source,
+                        })
+                    } else {
+                        File::open(path).map_err(|source| RuntimeError::Io {
+                            program: path.to_owned(),
+                            source,
+                        })
+                    };
+                    match res {
+                        Ok(file) => {
+                            if let Err(e) = dup2_file_to_fd(&file, spec.fd) {
+                                self.emit_builtin_stderr(
+                                    &format!("bash: {path}: {e}\n"),
+                                    redirects,
+                                );
+                                return Ok(1);
+                            }
+                        }
+                        Err(e) => {
+                            self.emit_builtin_stderr(&format!("bash: {path}: {e}\n"), redirects);
+                            return Ok(1);
+                        }
+                    }
+                }
+                RedirectMode::OutputTruncate(path) if spec.fd >= 3 => {
+                    match open_output_truncate(path) {
+                        Ok(file) => {
+                            if let Err(e) = dup2_file_to_fd(&file, spec.fd) {
+                                self.emit_builtin_stderr(
+                                    &format!("bash: {path}: {e}\n"),
+                                    redirects,
+                                );
+                                return Ok(1);
+                            }
+                        }
+                        Err(e) => {
+                            self.emit_builtin_stderr(&format!("bash: {path}: {e}\n"), redirects);
+                            return Ok(1);
+                        }
+                    }
+                }
+                RedirectMode::OutputAppend(path) if spec.fd >= 3 => {
+                    match OpenOptions::new().create(true).append(true).open(path) {
+                        Ok(file) => {
+                            if let Err(e) = dup2_file_to_fd(&file, spec.fd) {
+                                self.emit_builtin_stderr(
+                                    &format!("bash: {path}: {e}\n"),
+                                    redirects,
+                                );
+                                return Ok(1);
+                            }
+                        }
+                        Err(e) => {
+                            self.emit_builtin_stderr(&format!("bash: {path}: {e}\n"), redirects);
+                            return Ok(1);
+                        }
+                    }
+                }
+                RedirectMode::DupOutput { target_fd } | RedirectMode::DupInput { target_fd }
+                    if spec.fd >= 3 =>
+                {
+                    // SAFETY: Duplicating target_fd onto spec.fd >= 3.
+                    let rc =
+                        unsafe { libc::dup2(target_fd as libc::c_int, spec.fd as libc::c_int) };
+                    if rc < 0 {
+                        let e = io::Error::last_os_error();
+                        self.emit_builtin_stderr(&format!("bash: {target_fd}: {e}\n"), redirects);
+                        return Ok(1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = redirects;
+        self.emit_builtin_output("", redirects)?;
+        Ok(0)
+    }
+
+    fn builtin_kill(
+        &mut self,
+        args: &[&str],
+        redirects: &[RedirectSpec<'_>],
+    ) -> RuntimeResult<i32> {
+        #[cfg(unix)]
+        let sig_table: &[(i32, &str)] = &[
+            (libc::SIGHUP, "SIGHUP"),
+            (libc::SIGINT, "SIGINT"),
+            (libc::SIGQUIT, "SIGQUIT"),
+            (libc::SIGILL, "SIGILL"),
+            (libc::SIGTRAP, "SIGTRAP"),
+            (libc::SIGABRT, "SIGABRT"),
+            (libc::SIGFPE, "SIGFPE"),
+            (libc::SIGKILL, "SIGKILL"),
+            (libc::SIGBUS, "SIGBUS"),
+            (libc::SIGSEGV, "SIGSEGV"),
+            (libc::SIGSYS, "SIGSYS"),
+            (libc::SIGPIPE, "SIGPIPE"),
+            (libc::SIGALRM, "SIGALRM"),
+            (libc::SIGTERM, "SIGTERM"),
+            (libc::SIGURG, "SIGURG"),
+            (libc::SIGSTOP, "SIGSTOP"),
+            (libc::SIGTSTP, "SIGTSTP"),
+            (libc::SIGCONT, "SIGCONT"),
+            (libc::SIGCHLD, "SIGCHLD"),
+            (libc::SIGTTIN, "SIGTTIN"),
+            (libc::SIGTTOU, "SIGTTOU"),
+            (libc::SIGIO, "SIGIO"),
+            (libc::SIGXCPU, "SIGXCPU"),
+            (libc::SIGXFSZ, "SIGXFSZ"),
+            (libc::SIGVTALRM, "SIGVTALRM"),
+            (libc::SIGPROF, "SIGPROF"),
+            (libc::SIGWINCH, "SIGWINCH"),
+            (libc::SIGUSR1, "SIGUSR1"),
+            (libc::SIGUSR2, "SIGUSR2"),
+        ];
+        #[cfg(not(unix))]
+        let sig_table: &[(i32, &str)] = &[
+            (1, "SIGHUP"),
+            (2, "SIGINT"),
+            (9, "SIGKILL"),
+            (15, "SIGTERM"),
+        ];
+
+        let resolve_sig = |spec: &str| -> Option<i32> {
+            if let Ok(n) = spec.parse::<i32>() {
+                return Some(n);
+            }
+            let upper = spec.to_ascii_uppercase();
+            let with_sig = if upper.starts_with("SIG") {
+                upper
+            } else {
+                format!("SIG{upper}")
+            };
+            sig_table
+                .iter()
+                .find(|(_, name)| *name == with_sig)
+                .map(|(num, _)| *num)
+        };
+
+        if args.first().copied() == Some("-l") || args.first().copied() == Some("-L") {
+            if args.len() == 1 {
+                let mut out = String::new();
+                for (i, (num, name)) in sig_table.iter().enumerate() {
+                    if i > 0 && i % 5 == 0 {
+                        out.push('\n');
+                    } else if i > 0 {
+                        out.push('\t');
+                    }
+                    out.push_str(&format!("{num:2}) {name}"));
+                }
+                out.push('\n');
+                self.emit_builtin_output(&out, redirects)?;
+                return Ok(0);
+            }
+            let mut out = String::new();
+            for &spec in &args[1..] {
+                if let Ok(mut num) = spec.parse::<i32>() {
+                    if num > 128 {
+                        num -= 128;
+                    }
+                    if let Some((_, name)) = sig_table.iter().find(|(n, _)| *n == num) {
+                        out.push_str(name.strip_prefix("SIG").unwrap_or(name));
+                        out.push('\n');
+                    } else {
+                        return Ok(1);
+                    }
+                } else if let Some(num) = resolve_sig(spec) {
+                    out.push_str(&format!("{num}\n"));
+                } else {
+                    return Ok(1);
+                }
+            }
+            self.emit_builtin_output(&out, redirects)?;
+            return Ok(0);
+        }
+
+        #[cfg(unix)]
+        let mut sig = libc::SIGTERM;
+        #[cfg(not(unix))]
+        let mut sig = 15i32;
+        let mut idx = 0usize;
+        if let Some(&first) = args.first() {
+            if first == "-s" || first == "-n" {
+                if let Some(&spec) = args.get(1) {
+                    let Some(s) = resolve_sig(spec) else {
+                        self.emit_builtin_stderr(
+                            &format!("kill: {spec}: invalid signal specification\n"),
+                            redirects,
+                        );
+                        return Ok(1);
+                    };
+                    sig = s;
+                    idx = 2;
+                } else {
+                    return Ok(2);
+                }
+            } else if let Some(rest) = first.strip_prefix('-') {
+                if first != "--" && !rest.is_empty() {
+                    if let Some(s) = resolve_sig(rest) {
+                        sig = s;
+                        idx = 1;
+                    }
+                }
+            }
+        }
+        if args.get(idx).copied() == Some("--") {
+            idx += 1;
+        }
+        if idx >= args.len() {
+            return Ok(2);
+        }
+        self.reap_finished_bg_jobs();
+        let mut status = 0;
+        for &pid_str in &args[idx..] {
+            let Ok(pid) = pid_str.parse::<i32>() else {
+                self.emit_builtin_stderr(
+                    &format!("kill: {pid_str}: arguments must be process or job IDs\n"),
+                    redirects,
+                );
+                status = 1;
+                continue;
+            };
+            #[cfg(unix)]
+            {
+                let pid_u32 = u32::try_from(pid).ok();
+                if pid_u32.is_some_and(|p| self.bg_statuses.contains_key(&p)) {
+                    status = 1;
+                    continue;
+                }
+                // SAFETY: Sending signal `sig` to process group (when tracked bg job and sig != 0) or `pid`.
+                let rc = unsafe {
+                    if sig != 0 && pid_u32.is_some_and(|p| self.bg_pids.contains(&p)) {
+                        let pgrp_rc = libc::kill(-(pid as libc::pid_t), sig);
+                        if pgrp_rc == 0 {
+                            0
+                        } else {
+                            libc::kill(pid as libc::pid_t, sig)
+                        }
+                    } else {
+                        libc::kill(pid as libc::pid_t, sig)
+                    }
+                };
+                if rc != 0 {
+                    status = 1;
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (pid, sig);
+                status = 1;
+            }
+        }
+        Ok(status)
     }
 
     fn builtin_umask(
@@ -2193,16 +2895,40 @@ impl ShellState {
         }
     }
 
+    fn snapshot_local_binding(&mut self, name: &str) {
+        if let Some(frame) = self.local_scopes.last_mut() {
+            if !frame.contains_key(name) {
+                frame.insert(
+                    name.to_owned(),
+                    LocalSavedVar {
+                        var: self.vars.get(name).cloned(),
+                        array: self.arrays.get(name).cloned(),
+                        assoc: self.assoc_arrays.get(name).cloned(),
+                        is_int: self.int_vars.contains(name),
+                        ifs: if name == "IFS" {
+                            Some(self.ifs.clone())
+                        } else {
+                            None
+                        },
+                    },
+                );
+            }
+        }
+    }
+
     fn builtin_declare(
         &mut self,
         cmd: &str,
         args: &[&str],
         redirects: &[RedirectSpec<'_>],
     ) -> RuntimeResult<i32> {
+        let is_local_cmd = cmd == "local";
         let mut export_var = cmd == "export";
         let mut is_array = false;
         let mut is_assoc = false;
         let mut is_nameref = false;
+        let mut is_int = false;
+        let mut clear_int = false;
         let mut list_funcs = false;
         let mut names_only = Vec::new();
         for &arg in args {
@@ -2218,6 +2944,14 @@ impl ShellState {
                 }
                 if arg.contains('F') && arg.starts_with('-') {
                     list_funcs = true;
+                }
+                if arg.contains('i') && arg.starts_with('-') {
+                    is_int = true;
+                    clear_int = false;
+                }
+                if arg.contains('i') && arg.starts_with('+') {
+                    is_int = false;
+                    clear_int = true;
                 }
                 if arg.contains('n') && arg.starts_with('-') {
                     is_nameref = true;
@@ -2242,6 +2976,17 @@ impl ShellState {
             if let Some((raw_name, val)) = arg.split_once('=') {
                 let append = raw_name.ends_with('+');
                 let name = raw_name.strip_suffix('+').unwrap_or(raw_name);
+                if is_local_cmd {
+                    self.snapshot_local_binding(name);
+                    if !is_int && !append {
+                        self.int_vars.remove(name);
+                    }
+                }
+                if is_int {
+                    self.int_vars.insert(name.to_owned());
+                } else if clear_int {
+                    self.int_vars.remove(name);
+                }
                 let trimmed = val.trim();
                 if (is_array || trimmed.starts_with('('))
                     && trimmed.starts_with('(')
@@ -2264,23 +3009,38 @@ impl ShellState {
                     self.set_var(name, val);
                     if export_var {
                         let target = self.resolve_nameref(name).to_owned();
+                        let stored = self.vars.get(&target).cloned().unwrap_or_default();
                         unsafe {
-                            std::env::set_var(target, val);
+                            std::env::set_var(target, stored);
                         }
                     }
                 }
-            } else if is_assoc {
-                if !self.func_stack.is_empty() {
-                    self.assoc_arrays.insert(arg.to_owned(), Vec::new());
-                } else {
-                    self.assoc_arrays.entry(arg.to_owned()).or_default();
+            } else {
+                if is_local_cmd {
+                    self.snapshot_local_binding(arg);
+                    self.vars.remove(arg);
+                    self.arrays.remove(arg);
+                    self.assoc_arrays.remove(arg);
+                    self.int_vars.remove(arg);
                 }
-            } else if is_array {
-                self.arrays.entry(arg.to_owned()).or_default();
-            } else if export_var {
-                if let Some(val) = self.vars.get(arg).cloned() {
-                    unsafe {
-                        std::env::set_var(arg, val);
+                if is_int {
+                    self.int_vars.insert(arg.to_owned());
+                } else if clear_int {
+                    self.int_vars.remove(arg);
+                }
+                if is_assoc {
+                    if !self.func_stack.is_empty() {
+                        self.assoc_arrays.insert(arg.to_owned(), Vec::new());
+                    } else {
+                        self.assoc_arrays.entry(arg.to_owned()).or_default();
+                    }
+                } else if is_array {
+                    self.arrays.entry(arg.to_owned()).or_default();
+                } else if export_var {
+                    if let Some(val) = self.vars.get(arg).cloned() {
+                        unsafe {
+                            std::env::set_var(arg, val);
+                        }
                     }
                 }
             }
@@ -2555,7 +3315,7 @@ impl ShellState {
         }
         let fmt = args[idx];
         let val_args = &args[idx + 1..];
-        let mut out = String::new();
+        let mut out: Vec<u8> = Vec::new();
         let mut arg_i = 0usize;
         let start_epoch = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2566,16 +3326,16 @@ impl ShellState {
         loop {
             let prev_arg_i = arg_i;
             let formatted = format_bash_printf(fmt, val_args, &mut arg_i, start_epoch);
-            out.push_str(&formatted);
+            out.extend_from_slice(&formatted);
             if arg_i >= val_args.len() || arg_i == prev_arg_i {
                 break;
             }
         }
 
         if let Some(var_name) = target_var {
-            self.set_var(var_name, out);
+            self.set_var(var_name, String::from_utf8_lossy(&out).into_owned());
         } else {
-            self.emit_builtin_output(&out, redirects)?;
+            self.emit_builtin_output_bytes(&out, redirects)?;
         }
         Ok(0)
     }
@@ -2609,41 +3369,18 @@ impl ShellState {
         }
         let joined = args[idx..].join(" ");
         let mut out = if interpret_escapes {
-            let mut res = String::with_capacity(joined.len());
-            let mut chars = joined.chars().peekable();
-            while let Some(c) = chars.next() {
-                if c == '\\' {
-                    match chars.next() {
-                        Some('n') => res.push('\n'),
-                        Some('t') => res.push('\t'),
-                        Some('r') => res.push('\r'),
-                        Some('\\') => res.push('\\'),
-                        Some('a') => res.push('\x07'),
-                        Some('b') => res.push('\x08'),
-                        Some('f') => res.push('\x0c'),
-                        Some('v') => res.push('\x0b'),
-                        Some('c') => {
-                            no_newline = true;
-                            break;
-                        }
-                        Some(other) => {
-                            res.push('\\');
-                            res.push(other);
-                        }
-                        None => res.push('\\'),
-                    }
-                } else {
-                    res.push(c);
-                }
+            let (bytes, stop) = unescape_bash_bytes(&joined, true, true);
+            if stop {
+                no_newline = true;
             }
-            res
+            bytes
         } else {
-            joined
+            joined.into_bytes()
         };
         if !no_newline {
-            out.push('\n');
+            out.push(b'\n');
         }
-        self.emit_builtin_output(&out, redirects)?;
+        self.emit_builtin_output_bytes(&out, redirects)?;
         Ok(0)
     }
 
@@ -2936,6 +3673,23 @@ impl ShellState {
         Ok(if got_eof { 1 } else { 0 })
     }
 
+    fn set_read_target(&mut self, target_name: &str, value: &str) {
+        if let Some(rest) = target_name.strip_suffix(']') {
+            if let Some((arr, idx_expr)) = rest.split_once('[') {
+                if !arr.is_empty() {
+                    if self.is_assoc_array(arr) {
+                        self.set_assoc_elem(arr, idx_expr.to_owned(), value.to_owned());
+                    } else {
+                        let idx = self.eval_arith(idx_expr).max(0) as usize;
+                        self.set_array_elem(arr, idx, value.to_owned());
+                    }
+                    return;
+                }
+            }
+        }
+        self.set_var(target_name, value);
+    }
+
     fn assign_read_vars(
         &mut self,
         line: &str,
@@ -2974,7 +3728,7 @@ impl ShellState {
         if var_names.len() == 1 {
             let ifs = self.ifs.clone().unwrap_or_else(|| " \t\n".to_owned());
             let trimmed = processed.trim_matches(|c| ifs.contains(c));
-            self.set_var(var_names[0], trimmed);
+            self.set_read_target(var_names[0], trimmed);
             return;
         }
 
@@ -2983,12 +3737,12 @@ impl ShellState {
         for (i, &name) in var_names.iter().enumerate() {
             if i + 1 == var_names.len() {
                 let tail = rest.trim_end_matches(|c| ifs.contains(c));
-                self.set_var(name, tail);
+                self.set_read_target(name, tail);
             } else if let Some(pos) = rest.find(|c| ifs.contains(c)) {
-                self.set_var(name, &rest[..pos]);
+                self.set_read_target(name, &rest[..pos]);
                 rest = rest[pos..].trim_start_matches(|c| ifs.contains(c));
             } else {
-                self.set_var(name, rest);
+                self.set_read_target(name, rest);
                 rest = "";
             }
         }
@@ -3151,6 +3905,7 @@ pub fn is_shell_builtin(name: &str) -> bool {
             | "bg"
             | "fg"
             | "disown"
+            | "kill"
     )
 }
 
@@ -3291,6 +4046,63 @@ pub fn param_trim(val: &str, pat: &str, is_suffix: bool, longest: bool) -> Strin
     if pat.is_empty() {
         return val.to_owned();
     }
+    if let Some(lit) = if !pat.contains(['*', '?', '[', '\\']) {
+        Some(pat.to_owned())
+    } else {
+        unescape_glob_literal(pat)
+    } {
+        return if is_suffix {
+            val.strip_suffix(&lit).unwrap_or(val).to_owned()
+        } else {
+            val.strip_prefix(&lit).unwrap_or(val).to_owned()
+        };
+    }
+    if let Some(rest) = pat.strip_prefix('*') {
+        if let Some(lit) = unescape_glob_literal(rest) {
+            return if !is_suffix {
+                let pos = if longest {
+                    val.rfind(&lit)
+                } else {
+                    val.find(&lit)
+                };
+                match pos {
+                    Some(i) => val[i + lit.len()..].to_owned(),
+                    None => val.to_owned(),
+                }
+            } else if val.ends_with(&lit) {
+                if longest {
+                    String::new()
+                } else {
+                    val[..val.len() - lit.len()].to_owned()
+                }
+            } else {
+                val.to_owned()
+            };
+        }
+    }
+    if let Some(rest) = pat.strip_suffix('*') {
+        if let Some(lit) = unescape_glob_literal(rest) {
+            return if is_suffix {
+                let pos = if longest {
+                    val.find(&lit)
+                } else {
+                    val.rfind(&lit)
+                };
+                match pos {
+                    Some(i) => val[..i].to_owned(),
+                    None => val.to_owned(),
+                }
+            } else if val.starts_with(&lit) {
+                if longest {
+                    String::new()
+                } else {
+                    val[lit.len()..].to_owned()
+                }
+            } else {
+                val.to_owned()
+            };
+        }
+    }
     let mut boundaries: Vec<usize> = val.char_indices().map(|(i, _)| i).collect();
     boundaries.push(val.len());
     if !is_suffix {
@@ -3323,44 +4135,241 @@ pub fn param_trim(val: &str, pat: &str, is_suffix: bool, longest: bool) -> Strin
     val.to_owned()
 }
 
-/// Replaces first or all occurrences of glob `pat` in `val` with `repl` (`/` and `//`).
-pub fn param_replace(val: &str, pat: &str, repl: &str, replace_all: bool) -> String {
+fn unescape_glob_literal(pat: &str) -> Option<String> {
+    let mut out = String::with_capacity(pat.len());
+    let mut chars = pat.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            } else {
+                out.push('\\');
+            }
+        } else if matches!(ch, '*' | '?' | '[') {
+            return None;
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
+fn parse_glob_bracket_to_regex(pat: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = pat.as_bytes();
+    let mut j = start + 1;
+    if j >= bytes.len() {
+        return None;
+    }
+    let mut out = String::from("[");
+    if bytes[j] == b'!' || bytes[j] == b'^' {
+        out.push('^');
+        j += 1;
+    }
+    if j < bytes.len() && bytes[j] == b']' {
+        out.push_str("\\]");
+        j += 1;
+    }
+    while j < bytes.len() {
+        if bytes[j] == b']' {
+            out.push(']');
+            return Some((out, j + 1));
+        }
+        if bytes[j] == b'[' && j + 1 < bytes.len() && bytes[j + 1] == b':' {
+            if let Some(rel_end) = pat[j + 2..].find(":]") {
+                let class_end = j + 2 + rel_end + 2;
+                out.push_str(&pat[j..class_end]);
+                j = class_end;
+                continue;
+            }
+        }
+        if bytes[j] == b'\\' && j + 1 < bytes.len() {
+            let next = pat[j + 1..].chars().next()?;
+            out.push('\\');
+            out.push(next);
+            j += 1 + next.len_utf8();
+            continue;
+        }
+        let ch = pat[j..].chars().next()?;
+        if matches!(ch, '[' | '&' | '|' | '~') {
+            out.push('\\');
+        }
+        out.push(ch);
+        j += ch.len_utf8();
+    }
+    None
+}
+
+fn glob_to_regex(pat: &str, anchor: &str) -> Option<regex::Regex> {
+    let mut re = String::with_capacity(pat.len() * 2 + 12);
+    re.push_str("(?s)");
+    if anchor == "prefix" {
+        re.push_str("^(?:");
+    } else {
+        re.push_str("(?:");
+    }
+    let bytes = pat.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = pat[i..].chars().next()?;
+        match ch {
+            '*' => {
+                re.push_str(".*");
+                i += 1;
+            }
+            '?' => {
+                re.push('.');
+                i += 1;
+            }
+            '\\' => {
+                i += 1;
+                if i < bytes.len() {
+                    let next = pat[i..].chars().next()?;
+                    re.push_str(&regex::escape(&next.to_string()));
+                    i += next.len_utf8();
+                } else {
+                    re.push_str("\\\\");
+                }
+            }
+            '[' => {
+                if let Some((class_re, next_i)) = parse_glob_bracket_to_regex(pat, i) {
+                    re.push_str(&class_re);
+                    i = next_i;
+                } else {
+                    re.push_str("\\[");
+                    i += 1;
+                }
+            }
+            _ => {
+                re.push_str(&regex::escape(&ch.to_string()));
+                i += ch.len_utf8();
+            }
+        }
+    }
+    if anchor == "suffix" {
+        re.push_str(")$");
+    } else {
+        re.push(')');
+    }
+    regex::Regex::new(&re).ok()
+}
+
+/// Replaces pattern matches with optional prefix (`#`) or suffix (`%`) anchor.
+pub fn param_replace_anchored(
+    val: &str,
+    pat: &str,
+    repl: &str,
+    replace_all: bool,
+    anchor: &str,
+) -> String {
     if pat.is_empty() {
         return val.to_owned();
     }
-    if !pat.contains(['*', '?', '[']) {
-        return if replace_all {
-            val.replace(pat, repl)
-        } else {
-            val.replacen(pat, repl, 1)
+    let lit_owned;
+    let lit = if !pat.contains(['*', '?', '[', '\\']) {
+        Some(pat)
+    } else {
+        lit_owned = unescape_glob_literal(pat);
+        lit_owned.as_deref()
+    };
+    if let Some(lit) = lit {
+        return match anchor {
+            "prefix" => val
+                .strip_prefix(lit)
+                .map_or_else(|| val.to_owned(), |rest| format!("{repl}{rest}")),
+            "suffix" => val
+                .strip_suffix(lit)
+                .map_or_else(|| val.to_owned(), |rest| format!("{rest}{repl}")),
+            _ => {
+                if replace_all {
+                    val.replace(lit, repl)
+                } else {
+                    val.replacen(lit, repl, 1)
+                }
+            }
         };
     }
-    let mut out = String::with_capacity(val.len());
-    let mut pos = 0usize;
-    while pos <= val.len() {
-        let mut matched_end: Option<usize> = None;
-        for end in (pos + 1..=val.len()).rev() {
-            if val.is_char_boundary(end) && pattern_match(pat, &val[pos..end]) {
-                matched_end = Some(end);
-                break;
+    if let Some(re) = glob_to_regex(pat, anchor) {
+        return match anchor {
+            "prefix" => re
+                .find(val)
+                .map_or_else(|| val.to_owned(), |m| format!("{repl}{}", &val[m.end()..])),
+            "suffix" => re.find(val).map_or_else(
+                || val.to_owned(),
+                |m| format!("{}{repl}", &val[..m.start()]),
+            ),
+            _ if !replace_all => re.find(val).map_or_else(
+                || val.to_owned(),
+                |m| format!("{}{repl}{}", &val[..m.start()], &val[m.end()..]),
+            ),
+            _ => {
+                let mut out = String::with_capacity(val.len());
+                let mut last_end = 0usize;
+                let mut replaced_any = false;
+                for m in re.find_iter(val) {
+                    if m.is_empty() && replaced_any && m.start() == last_end {
+                        continue;
+                    }
+                    out.push_str(&val[last_end..m.start()]);
+                    out.push_str(repl);
+                    last_end = m.end();
+                    replaced_any = true;
+                }
+                out.push_str(&val[last_end..]);
+                out
             }
+        };
+    }
+    match anchor {
+        "prefix" => {
+            for end in (1..=val.len()).rev() {
+                if val.is_char_boundary(end) && pattern_match(pat, &val[..end]) {
+                    return format!("{repl}{}", &val[end..]);
+                }
+            }
+            val.to_owned()
         }
-        if let Some(end) = matched_end {
-            out.push_str(repl);
-            pos = end;
-            if !replace_all {
-                out.push_str(&val[pos..]);
-                break;
+        "suffix" => {
+            for start in 0..val.len() {
+                if val.is_char_boundary(start) && pattern_match(pat, &val[start..]) {
+                    return format!("{}{repl}", &val[..start]);
+                }
             }
-        } else if pos < val.len() {
-            let ch = val[pos..].chars().next().expect("valid char");
-            out.push(ch);
-            pos += ch.len_utf8();
-        } else {
-            break;
+            val.to_owned()
+        }
+        _ => {
+            let mut out = String::with_capacity(val.len());
+            let mut pos = 0usize;
+            while pos <= val.len() {
+                let mut matched_end: Option<usize> = None;
+                for end in (pos + 1..=val.len()).rev() {
+                    if val.is_char_boundary(end) && pattern_match(pat, &val[pos..end]) {
+                        matched_end = Some(end);
+                        break;
+                    }
+                }
+                if let Some(end) = matched_end {
+                    out.push_str(repl);
+                    pos = end;
+                    if !replace_all {
+                        out.push_str(&val[pos..]);
+                        break;
+                    }
+                } else if pos < val.len() {
+                    let ch = val[pos..].chars().next().expect("valid char");
+                    out.push(ch);
+                    pos += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            out
         }
     }
-    out
+}
+
+/// Replaces first or all occurrences of glob `pat` in `val` with `repl` (`/` and `//`).
+pub fn param_replace(val: &str, pat: &str, repl: &str, replace_all: bool) -> String {
+    param_replace_anchored(val, pat, repl, replace_all, "none")
 }
 
 /// Extracts a character substring `${var:offset[:len]}`.
@@ -3468,6 +4477,79 @@ fn glob_match_chars(pat: &[char], txt: &[char]) -> bool {
     pi == pat.len()
 }
 
+/// Normalizes POSIX ERE bracket expressions so Rust's `regex` crate accepts
+/// leading `]` inside `[...]` (e.g. `[][]`, `[^]]`) and bare `[` inside `[...]`.
+fn normalize_posix_ere(pattern: &str) -> String {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::with_capacity(pattern.len() + 4);
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' {
+            out.push('\\');
+            i += 1;
+            if i < chars.len() {
+                out.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+        if ch != '[' {
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+
+        // Entering a bracket expression `[...]`.
+        out.push('[');
+        i += 1;
+        if i < chars.len() && chars[i] == '^' {
+            out.push('^');
+            i += 1;
+        }
+        if i < chars.len() && chars[i] == ']' {
+            out.push_str("\\]");
+            i += 1;
+        }
+        while i < chars.len() {
+            let c = chars[i];
+            if c == '\\' {
+                out.push('\\');
+                i += 1;
+                if i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                }
+                continue;
+            }
+            if c == '[' && i + 1 < chars.len() && matches!(chars[i + 1], ':' | '=' | '.') {
+                let delim = chars[i + 1];
+                if let Some(rel_end) = chars[i + 2..].windows(2).position(|w| w == [delim, ']']) {
+                    let end = i + 2 + rel_end + 2;
+                    for &k in &chars[i..end] {
+                        out.push(k);
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+            if c == '[' {
+                out.push_str("\\[");
+                i += 1;
+                continue;
+            }
+            if c == ']' {
+                out.push(']');
+                i += 1;
+                break;
+            }
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
 fn match_char_class(rest: &[char], ch: char) -> Option<(bool, usize)> {
     if rest.is_empty() {
         return None;
@@ -3518,6 +4600,10 @@ fn match_char_class(rest: &[char], ch: char) -> Option<(bool, usize)> {
                     "lower" => ch.is_ascii_lowercase(),
                     "punct" => ch.is_ascii_punctuation(),
                     "print" => ch.is_ascii_graphic() || ch == ' ',
+                    "ascii" => ch.is_ascii(),
+                    "cntrl" => ch.is_ascii_control(),
+                    "graph" => ch.is_ascii_graphic(),
+                    "xdigit" => ch.is_ascii_hexdigit(),
                     _ => false,
                 };
                 if hit {
@@ -3551,11 +4637,210 @@ pub enum RedirectMode<'a> {
     OutputTruncate(&'a str),
     OutputAppend(&'a str),
     Input(&'a str),
+    ReadWrite(&'a str),
     InputBytes(&'a [u8]),
     ReadWriteProcSubst,
+    DupInput { target_fd: u32 },
     DupOutput { target_fd: u32 },
     DupStdoutToStderr,
     CloseFd,
+}
+
+#[cfg(unix)]
+fn decode_wait_status(status: libc::c_int) -> i32 {
+    if libc::WIFEXITED(status) {
+        libc::WEXITSTATUS(status)
+    } else if libc::WIFSIGNALED(status) {
+        128 + libc::WTERMSIG(status)
+    } else {
+        1
+    }
+}
+
+fn open_dev_net_file(path: &str) -> Option<io::Result<File>> {
+    use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
+    use std::time::Duration;
+
+    if let Some(rest) = path.strip_prefix("/dev/tcp/") {
+        let Some((host, port_str)) = rest.rsplit_once('/') else {
+            return Some(Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid /dev/tcp path",
+            )));
+        };
+        let Ok(port) = port_str.parse::<u16>() else {
+            return Some(Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid /dev/tcp port",
+            )));
+        };
+        #[cfg(unix)]
+        {
+            let addrs = match (host, port).to_socket_addrs() {
+                Ok(a) => a,
+                Err(e) => return Some(Err(e)),
+            };
+            let mut last_err = None;
+            for addr in addrs {
+                match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
+                    Ok(stream) => {
+                        let owned: std::os::fd::OwnedFd = stream.into();
+                        return Some(Ok(File::from(owned)));
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            return Some(Err(last_err.unwrap_or_else(|| {
+                io::Error::new(io::ErrorKind::AddrNotAvailable, "no resolved addresses")
+            })));
+        }
+        #[cfg(not(unix))]
+        return Some(Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "/dev/tcp requires unix",
+        )));
+    }
+
+    if let Some(rest) = path.strip_prefix("/dev/udp/") {
+        let Some((host, port_str)) = rest.rsplit_once('/') else {
+            return Some(Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid /dev/udp path",
+            )));
+        };
+        let Ok(port) = port_str.parse::<u16>() else {
+            return Some(Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid /dev/udp port",
+            )));
+        };
+        #[cfg(unix)]
+        {
+            let addrs = match (host, port).to_socket_addrs() {
+                Ok(a) => a,
+                Err(e) => return Some(Err(e)),
+            };
+            let mut last_err = None;
+            for addr in addrs {
+                let bind_addr = if addr.is_ipv6() {
+                    "[::]:0"
+                } else {
+                    "0.0.0.0:0"
+                };
+                if let Ok(sock) = UdpSocket::bind(bind_addr) {
+                    match sock.connect(addr) {
+                        Ok(()) => {
+                            let owned: std::os::fd::OwnedFd = sock.into();
+                            return Some(Ok(File::from(owned)));
+                        }
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+            }
+            return Some(Err(last_err.unwrap_or_else(|| {
+                io::Error::new(io::ErrorKind::AddrNotAvailable, "no resolved addresses")
+            })));
+        }
+        #[cfg(not(unix))]
+        return Some(Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "/dev/udp requires unix",
+        )));
+    }
+
+    None
+}
+
+fn open_redirect_read_write(path: &str) -> RuntimeResult<File> {
+    if let Some(net_res) = open_dev_net_file(path) {
+        return net_res.map_err(|source| RuntimeError::Io {
+            program: path.to_owned(),
+            source,
+        });
+    }
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|source| RuntimeError::Io {
+            program: path.to_owned(),
+            source,
+        })
+}
+
+fn dup_fd_to_file(fd: u32) -> RuntimeResult<File> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::FromRawFd;
+        // SAFETY: `dup` duplicates an open file descriptor and transfers ownership to `File`.
+        let duped = unsafe { libc::dup(fd as libc::c_int) };
+        if duped < 0 {
+            return Err(RuntimeError::Io {
+                program: format!("fd {fd}"),
+                source: io::Error::last_os_error(),
+            });
+        }
+        // SAFETY: `duped` is a newly allocated valid file descriptor.
+        Ok(unsafe { File::from_raw_fd(duped) })
+    }
+    #[cfg(not(unix))]
+    {
+        Err(RuntimeError::Io {
+            program: format!("fd {fd}"),
+            source: io::Error::new(io::ErrorKind::Unsupported, "fd dup requires unix"),
+        })
+    }
+}
+
+#[cfg(unix)]
+fn dup2_file_to_fd(file: &File, target_fd: u32) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: `dup2` duplicates `file`'s raw fd onto `target_fd`.
+    let rc = unsafe { libc::dup2(file.as_raw_fd(), target_fd as libc::c_int) };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn write_all_to_fd(fd: u32, bytes: &[u8]) -> RuntimeResult<()> {
+    #[cfg(unix)]
+    {
+        let mut offset = 0usize;
+        while offset < bytes.len() {
+            // SAFETY: Writing valid slice memory to an open file descriptor.
+            let n = unsafe {
+                libc::write(
+                    fd as libc::c_int,
+                    bytes[offset..].as_ptr().cast(),
+                    bytes.len() - offset,
+                )
+            };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == io::ErrorKind::BrokenPipe {
+                    return Ok(());
+                }
+                return Err(RuntimeError::Io {
+                    program: format!("fd {fd}"),
+                    source: err,
+                });
+            }
+            offset += n as usize;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (fd, bytes);
+        Ok(())
+    }
 }
 
 fn open_output_truncate(path: &str) -> RuntimeResult<File> {
@@ -3582,6 +4867,149 @@ pub struct RedirectSpec<'a> {
     pub mode: RedirectMode<'a>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResolvedStream {
+    ParentStdout,
+    ParentStderr,
+    Opened(usize),
+}
+
+struct PreparedRedirects<'a> {
+    files: Vec<File>,
+    fd1: ResolvedStream,
+    fd2: ResolvedStream,
+    stdin_bytes: Option<&'a [u8]>,
+    stdin_redirected: bool,
+}
+
+fn resolve_command_redirects<'a>(
+    cmd: &mut Command,
+    program: &str,
+    redirects: &[RedirectSpec<'a>],
+) -> RuntimeResult<PreparedRedirects<'a>> {
+    let mut files: Vec<File> = Vec::new();
+    let mut fd1 = ResolvedStream::ParentStdout;
+    let mut fd2 = ResolvedStream::ParentStderr;
+    let mut stdin_bytes: Option<&'a [u8]> = None;
+    let mut stdin_redirected = false;
+
+    for spec in redirects {
+        match (spec.fd, spec.mode) {
+            (0, RedirectMode::Input(path)) => {
+                let file = if let Some(net_res) = open_dev_net_file(path) {
+                    net_res.map_err(|source| RuntimeError::Io {
+                        program: path.to_owned(),
+                        source,
+                    })?
+                } else {
+                    File::open(path).map_err(|source| RuntimeError::Io {
+                        program: path.to_owned(),
+                        source,
+                    })?
+                };
+                cmd.stdin(Stdio::from(file));
+                stdin_bytes = None;
+                stdin_redirected = true;
+            }
+            (0, RedirectMode::ReadWrite(path)) => {
+                let file = open_redirect_read_write(path)?;
+                cmd.stdin(Stdio::from(file));
+                stdin_bytes = None;
+                stdin_redirected = true;
+            }
+            (0, RedirectMode::DupInput { target_fd }) if target_fd >= 3 => {
+                let file = dup_fd_to_file(target_fd)?;
+                cmd.stdin(Stdio::from(file));
+                stdin_bytes = None;
+                stdin_redirected = true;
+            }
+            (0, RedirectMode::InputBytes(bytes)) => {
+                stdin_bytes = Some(bytes);
+                cmd.stdin(Stdio::piped());
+                stdin_redirected = true;
+            }
+            (fd @ (1 | 2), RedirectMode::OutputTruncate(path)) => {
+                let file = open_output_truncate(path)?;
+                let idx = files.len();
+                files.push(file);
+                if fd == 1 {
+                    fd1 = ResolvedStream::Opened(idx);
+                } else {
+                    fd2 = ResolvedStream::Opened(idx);
+                }
+            }
+            (fd @ (1 | 2), RedirectMode::OutputAppend(path)) => {
+                let file = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .map_err(|source| RuntimeError::Io {
+                        program: path.to_owned(),
+                        source,
+                    })?;
+                let idx = files.len();
+                files.push(file);
+                if fd == 1 {
+                    fd1 = ResolvedStream::Opened(idx);
+                } else {
+                    fd2 = ResolvedStream::Opened(idx);
+                }
+            }
+            (fd @ (1 | 2), RedirectMode::ReadWrite(path)) => {
+                let file = open_redirect_read_write(path)?;
+                let idx = files.len();
+                files.push(file);
+                if fd == 1 {
+                    fd1 = ResolvedStream::Opened(idx);
+                } else {
+                    fd2 = ResolvedStream::Opened(idx);
+                }
+            }
+            (fd @ (1 | 2), RedirectMode::DupOutput { target_fd }) if target_fd >= 3 => {
+                let file = dup_fd_to_file(target_fd)?;
+                let idx = files.len();
+                files.push(file);
+                if fd == 1 {
+                    fd1 = ResolvedStream::Opened(idx);
+                } else {
+                    fd2 = ResolvedStream::Opened(idx);
+                }
+            }
+            (1, RedirectMode::DupStdoutToStderr | RedirectMode::DupOutput { target_fd: 2 }) => {
+                fd1 = fd2;
+            }
+            (2, RedirectMode::DupOutput { target_fd: 1 }) => {
+                fd2 = fd1;
+            }
+            (fd @ (1 | 2), RedirectMode::CloseFd) => {
+                let file = open_output_truncate("/dev/null").map_err(|source| match source {
+                    RuntimeError::Io { source, .. } => RuntimeError::Io {
+                        program: program.to_owned(),
+                        source,
+                    },
+                    other => other,
+                })?;
+                let idx = files.len();
+                files.push(file);
+                if fd == 1 {
+                    fd1 = ResolvedStream::Opened(idx);
+                } else {
+                    fd2 = ResolvedStream::Opened(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(PreparedRedirects {
+        files,
+        fd1,
+        fd2,
+        stdin_bytes,
+        stdin_redirected,
+    })
+}
+
 /// Executes a command with explicit stdin/stdout/stderr redirections (`>`, `>>`, `<`, `2>&1`).
 pub fn run_command_with_redirects(
     program: &str,
@@ -3595,179 +5023,87 @@ pub fn run_command_with_redirects(
         cmd.env(k, v);
     }
 
-    let mut stdout_file: Option<File> = None;
-    let mut stderr_file: Option<File> = None;
-    let mut dup_stderr_to_stdout = false;
-    let mut dup_stdout_to_stderr = false;
-    let mut input_bytes: Option<&[u8]> = None;
-
-    for spec in redirects {
-        match (spec.fd, spec.mode) {
-            (0, RedirectMode::Input(path)) => {
-                let file = File::open(path).map_err(|source| RuntimeError::Io {
-                    program: path.to_owned(),
-                    source,
-                })?;
-                cmd.stdin(Stdio::from(file));
-                input_bytes = None;
-            }
-            (0, RedirectMode::InputBytes(bytes)) => {
-                input_bytes = Some(bytes);
-                cmd.stdin(Stdio::piped());
-            }
-            (1, RedirectMode::OutputTruncate(path)) => {
-                let file = open_output_truncate(path)?;
-                let cloned = file.try_clone().map_err(|source| RuntimeError::Io {
-                    program: path.to_owned(),
-                    source,
-                })?;
-                stdout_file = Some(cloned);
-                cmd.stdout(Stdio::from(file));
-            }
-            (1, RedirectMode::OutputAppend(path)) => {
-                let file = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(path)
-                    .map_err(|source| RuntimeError::Io {
-                        program: path.to_owned(),
-                        source,
-                    })?;
-                let cloned = file.try_clone().map_err(|source| RuntimeError::Io {
-                    program: path.to_owned(),
-                    source,
-                })?;
-                stdout_file = Some(cloned);
-                cmd.stdout(Stdio::from(file));
-            }
-            (2, RedirectMode::OutputTruncate(path)) => {
-                let file = open_output_truncate(path)?;
-                let cloned = file.try_clone().map_err(|source| RuntimeError::Io {
-                    program: path.to_owned(),
-                    source,
-                })?;
-                stderr_file = Some(cloned);
-                cmd.stderr(Stdio::from(file));
-            }
-            (2, RedirectMode::OutputAppend(path)) => {
-                let file = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(path)
-                    .map_err(|source| RuntimeError::Io {
-                        program: path.to_owned(),
-                        source,
-                    })?;
-                let cloned = file.try_clone().map_err(|source| RuntimeError::Io {
-                    program: path.to_owned(),
-                    source,
-                })?;
-                stderr_file = Some(cloned);
-                cmd.stderr(Stdio::from(file));
-            }
-            (1, RedirectMode::DupStdoutToStderr | RedirectMode::DupOutput { target_fd: 2 }) => {
-                if let Some(ref f) = stderr_file {
-                    let cloned = f.try_clone().map_err(|source| RuntimeError::Io {
-                        program: program.to_owned(),
-                        source,
-                    })?;
-                    cmd.stdout(Stdio::from(cloned));
-                } else {
-                    dup_stdout_to_stderr = true;
-                }
-            }
-            (2, RedirectMode::DupOutput { target_fd: 1 }) => {
-                if let Some(ref f) = stdout_file {
-                    let cloned = f.try_clone().map_err(|source| RuntimeError::Io {
-                        program: program.to_owned(),
-                        source,
-                    })?;
-                    cmd.stderr(Stdio::from(cloned));
-                } else {
-                    dup_stderr_to_stdout = true;
-                }
-            }
-            _ => {}
-        }
+    let prepared = resolve_command_redirects(&mut cmd, program, redirects)?;
+    if let ResolvedStream::Opened(idx) = prepared.fd1 {
+        let cloned = prepared.files[idx]
+            .try_clone()
+            .map_err(|source| RuntimeError::Io {
+                program: program.to_owned(),
+                source,
+            })?;
+        cmd.stdout(Stdio::from(cloned));
+    }
+    if let ResolvedStream::Opened(idx) = prepared.fd2 {
+        let cloned = prepared.files[idx]
+            .try_clone()
+            .map_err(|source| RuntimeError::Io {
+                program: program.to_owned(),
+                source,
+            })?;
+        cmd.stderr(Stdio::from(cloned));
     }
 
-    if dup_stdout_to_stderr {
-        let (mut reader, writer) = io::pipe().map_err(|source| RuntimeError::Io {
-            program: program.to_owned(),
-            source,
-        })?;
-        cmd.stdout(Stdio::from(writer));
-
-        let mut child = cmd.spawn().map_err(|source| RuntimeError::Io {
-            program: program.to_owned(),
-            source,
-        })?;
-        drop(cmd);
-
-        let copy_res = io::copy(&mut reader, &mut io::stderr());
-        let status = child.wait().map_err(|source| RuntimeError::Io {
-            program: program.to_owned(),
-            source,
-        })?;
-        copy_res.map_err(|source| RuntimeError::Io {
-            program: program.to_owned(),
-            source,
-        })?;
-        return Ok(status);
-    }
-
-    if dup_stderr_to_stdout {
-        let (mut reader, writer) = io::pipe().map_err(|source| RuntimeError::Io {
-            program: program.to_owned(),
-            source,
-        })?;
-        let stderr_writer = writer.try_clone().map_err(|source| RuntimeError::Io {
-            program: program.to_owned(),
-            source,
-        })?;
-        cmd.stdout(Stdio::from(writer));
-        cmd.stderr(Stdio::from(stderr_writer));
-
-        let mut child = cmd.spawn().map_err(|source| RuntimeError::Io {
-            program: program.to_owned(),
-            source,
-        })?;
-        drop(cmd);
-
-        let copy_res = io::copy(&mut reader, &mut io::stdout());
-        let status = child.wait().map_err(|source| RuntimeError::Io {
-            program: program.to_owned(),
-            source,
-        })?;
-        copy_res.map_err(|source| RuntimeError::Io {
-            program: program.to_owned(),
-            source,
-        })?;
-        return Ok(status);
-    }
-
-    if let Some(bytes) = input_bytes {
-        let mut child = cmd.spawn().map_err(|source| RuntimeError::Io {
-            program: program.to_owned(),
-            source,
-        })?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(bytes);
-        }
-        return child.wait().map_err(|source| RuntimeError::Io {
-            program: program.to_owned(),
-            source,
-        });
-    }
-
-    cmd.status().map_err(|source| RuntimeError::Io {
+    let io_err = |source| RuntimeError::Io {
         program: program.to_owned(),
         source,
-    })
+    };
+
+    let pipe_copy =
+        |mut cmd: Command, share_stdout: bool, to_stdout: bool| -> RuntimeResult<ExitStatus> {
+            let (mut reader, writer) = io::pipe().map_err(io_err)?;
+            if share_stdout {
+                let writer2 = writer.try_clone().map_err(io_err)?;
+                cmd.stdout(Stdio::from(writer));
+                cmd.stderr(Stdio::from(writer2));
+            } else if to_stdout {
+                cmd.stderr(Stdio::from(writer));
+            } else {
+                cmd.stdout(Stdio::from(writer));
+            }
+            let mut child = cmd.spawn().map_err(io_err)?;
+            drop(cmd);
+            let writer_handle = prepared.stdin_bytes.and_then(|bytes| {
+                let owned = bytes.to_vec();
+                child.stdin.take().map(|mut stdin| {
+                    std::thread::spawn(move || {
+                        let _ = stdin.write_all(&owned);
+                    })
+                })
+            });
+            let copy_res = if to_stdout {
+                io::copy(&mut reader, &mut io::stdout())
+            } else {
+                io::copy(&mut reader, &mut io::stderr())
+            };
+            let status = child.wait().map_err(io_err)?;
+            if let Some(h) = writer_handle {
+                let _ = h.join();
+            }
+            copy_res.map_err(io_err)?;
+            Ok(status)
+        };
+
+    match (prepared.fd1, prepared.fd2) {
+        (ResolvedStream::ParentStdout, ResolvedStream::ParentStdout) => pipe_copy(cmd, true, true),
+        (ResolvedStream::ParentStderr, ResolvedStream::ParentStderr) => pipe_copy(cmd, true, false),
+        (ResolvedStream::ParentStderr, _) => pipe_copy(cmd, false, false),
+        (_, ResolvedStream::ParentStdout) => pipe_copy(cmd, false, true),
+        _ => {
+            if let Some(bytes) = prepared.stdin_bytes {
+                let mut child = cmd.spawn().map_err(io_err)?;
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(bytes);
+                }
+                child.wait().map_err(io_err)
+            } else {
+                cmd.status().map_err(io_err)
+            }
+        }
+    }
 }
 
-/// Executes a command and returns its raw UTF-8 stdout (preserving trailing newlines) and exit code.
-pub fn command_subst_raw(program: &str, args: &[&str]) -> RuntimeResult<(String, i32)> {
+/// Executes a command and returns its raw byte stdout and exit code.
+pub fn command_subst_raw_bytes(program: &str, args: &[&str]) -> RuntimeResult<(Vec<u8>, i32)> {
     let output = Command::new(program)
         .args(args)
         .output()
@@ -3775,12 +5111,20 @@ pub fn command_subst_raw(program: &str, args: &[&str]) -> RuntimeResult<(String,
             program: program.to_owned(),
             source,
         })?;
+    Ok((
+        output.stdout,
+        ShellState::exit_code_from_status(&output.status),
+    ))
+}
 
-    let stdout = String::from_utf8(output.stdout).map_err(|source| RuntimeError::InvalidUtf8 {
+/// Executes a command and returns its raw UTF-8 stdout (preserving trailing newlines) and exit code.
+pub fn command_subst_raw(program: &str, args: &[&str]) -> RuntimeResult<(String, i32)> {
+    let (stdout_bytes, rc) = command_subst_raw_bytes(program, args)?;
+    let stdout = String::from_utf8(stdout_bytes).map_err(|source| RuntimeError::InvalidUtf8 {
         program: program.to_owned(),
         source,
     })?;
-    Ok((stdout, ShellState::exit_code_from_status(&output.status)))
+    Ok((stdout, rc))
 }
 
 /// Executes a command and returns its trimmed UTF-8 stdout and exit code (Bash `$(...)`).
@@ -3994,7 +5338,8 @@ impl ShellState {
         if let Some(data) = self.stdin_override.take() {
             self.push_stdin_override(data);
         }
-        if self.stdin_pipe.is_some() {
+        let has_builtin = stages.iter().any(|(prog, _)| is_shell_builtin(prog));
+        if self.stdin_pipe.is_some() || has_builtin {
             let saved = self.peek_stdin_state();
             self.push_stdout_capture();
             let res = self.run_pipeline_inherit_status(stages, false);
@@ -4457,9 +5802,82 @@ pub fn test_int_ge(a: &str, b: &str) -> bool {
     parse_int_pair(a, b).is_some_and(|(x, y)| x >= y)
 }
 
+fn contains_bare_arith_ident(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'0' && i + 1 < b.len() && matches!(b[i + 1], b'x' | b'X') {
+            i += 2;
+            while i < b.len() && b[i].is_ascii_hexdigit() {
+                i += 1;
+            }
+            continue;
+        }
+        if b[i].is_ascii_digit() {
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i < b.len() && b[i] == b'#' {
+                i += 1;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'_' | b'@')) {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn parse_test_int_operand(s: &str) -> Option<i64> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Ok(v) = t.parse::<i64>() {
+        return Some(v);
+    }
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        return i64::from_str_radix(hex, 16).ok();
+    }
+    if let Some(hex) = t.strip_prefix("-0x").or_else(|| t.strip_prefix("-0X")) {
+        return i64::from_str_radix(hex, 16).ok().map(i64::wrapping_neg);
+    }
+    if let Some((base_s, digits)) = t.split_once('#') {
+        let neg = base_s.starts_with('-');
+        let abs_base = base_s
+            .strip_prefix('-')
+            .or_else(|| base_s.strip_prefix('+'))
+            .unwrap_or(base_s);
+        if let Ok(base) = abs_base.parse::<u32>() {
+            if (2..=64).contains(&base) && !digits.is_empty() {
+                let v = parse_base_int(digits, base);
+                return Some(if neg { v.wrapping_neg() } else { v });
+            }
+        }
+        return None;
+    }
+    if contains_bare_arith_ident(t) {
+        return None;
+    }
+    let mut shell = ShellState::default();
+    let mut parser = ArithParser::new(t, &mut shell, 0);
+    let val = parser.parse_comma();
+    parser.skip_ws();
+    if parser.pos == parser.src.len() {
+        Some(val)
+    } else {
+        None
+    }
+}
+
 fn parse_int_pair(a: &str, b: &str) -> Option<(i64, i64)> {
-    let x = a.trim().parse::<i64>().ok()?;
-    let y = b.trim().parse::<i64>().ok()?;
+    let x = parse_test_int_operand(a)?;
+    let y = parse_test_int_operand(b)?;
     Some((x, y))
 }
 
@@ -5132,21 +6550,26 @@ fn parse_printf_int(arg: &str) -> i64 {
     parse_int_str(arg)
 }
 
-fn unescape_printf_str(s: &str, stop_on_c: bool) -> (String, bool) {
-    let mut out = String::with_capacity(s.len());
+fn push_char_utf8(out: &mut Vec<u8>, ch: char) {
+    let mut buf = [0u8; 4];
+    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+}
+
+fn unescape_bash_bytes(s: &str, stop_on_c: bool, echo_octal_zero: bool) -> (Vec<u8>, bool) {
+    let mut out = Vec::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\\' {
             match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some('r') => out.push('\r'),
-                Some('\\') => out.push('\\'),
-                Some('a') => out.push('\x07'),
-                Some('b') => out.push('\x08'),
-                Some('f') => out.push('\x0c'),
-                Some('v') => out.push('\x0b'),
-                Some('e') | Some('E') => out.push('\x1b'),
+                Some('n') => out.push(b'\n'),
+                Some('t') => out.push(b'\t'),
+                Some('r') => out.push(b'\r'),
+                Some('\\') => out.push(b'\\'),
+                Some('a') => out.push(0x07),
+                Some('b') => out.push(0x08),
+                Some('f') => out.push(0x0c),
+                Some('v') => out.push(0x0b),
+                Some('e') | Some('E') => out.push(0x1b),
                 Some('c') if stop_on_c => return (out, true),
                 Some('x') => {
                     let mut hex = String::new();
@@ -5161,10 +6584,31 @@ fn unescape_printf_str(s: &str, stop_on_c: bool) -> (String, bool) {
                         }
                     }
                     if let Ok(v) = u8::from_str_radix(&hex, 16) {
-                        out.push(v as char);
+                        out.push(v);
+                    } else {
+                        out.extend_from_slice(b"\\x");
                     }
                 }
-                Some(d @ '0'..='7') => {
+                Some('0') if echo_octal_zero => {
+                    let mut oct = String::new();
+                    for _ in 0..3 {
+                        if let Some(&nc) = chars.peek() {
+                            if ('0'..='7').contains(&nc) {
+                                oct.push(nc);
+                                chars.next();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    let v = if oct.is_empty() {
+                        0
+                    } else {
+                        u8::from_str_radix(&oct, 8).unwrap_or(0)
+                    };
+                    out.push(v);
+                }
+                Some(d @ '0'..='7') if !echo_octal_zero => {
                     let mut oct = String::from(d);
                     for _ in 0..2 {
                         if let Some(&nc) = chars.peek() {
@@ -5177,17 +6621,17 @@ fn unescape_printf_str(s: &str, stop_on_c: bool) -> (String, bool) {
                         }
                     }
                     if let Ok(v) = u8::from_str_radix(&oct, 8) {
-                        out.push(v as char);
+                        out.push(v);
                     }
                 }
                 Some(other) => {
-                    out.push('\\');
-                    out.push(other);
+                    out.push(b'\\');
+                    push_char_utf8(&mut out, other);
                 }
-                None => out.push('\\'),
+                None => out.push(b'\\'),
             }
         } else {
-            out.push(c);
+            push_char_utf8(&mut out, c);
         }
     }
     (out, false)
@@ -5232,9 +6676,9 @@ fn format_strftime(fmt: &str, epoch_opt: Option<i64>, start_epoch: i64) -> Strin
     String::new()
 }
 
-fn format_bash_printf(fmt: &str, args: &[&str], arg_i: &mut usize, start_epoch: i64) -> String {
+fn format_bash_printf(fmt: &str, args: &[&str], arg_i: &mut usize, start_epoch: i64) -> Vec<u8> {
     let bytes = fmt.as_bytes();
-    let mut out = String::new();
+    let mut out = Vec::with_capacity(fmt.len());
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'\\' {
@@ -5254,20 +6698,20 @@ fn format_bash_printf(fmt: &str, args: &[&str], arg_i: &mut usize, start_epoch: 
                     j += 1;
                 }
             }
-            let (unesc, _) = unescape_printf_str(&fmt[i..j], false);
-            out.push_str(&unesc);
+            let (unesc, _) = unescape_bash_bytes(&fmt[i..j], false, false);
+            out.extend_from_slice(&unesc);
             i = j;
             continue;
         }
         if bytes[i] != b'%' {
             let ch = fmt[i..].chars().next().expect("valid utf8");
-            out.push(ch);
+            push_char_utf8(&mut out, ch);
             i += ch.len_utf8();
             continue;
         }
         i += 1;
         if i < bytes.len() && bytes[i] == b'%' {
-            out.push('%');
+            out.push(b'%');
             i += 1;
             continue;
         }
@@ -5286,7 +6730,7 @@ fn format_bash_printf(fmt: &str, args: &[&str], arg_i: &mut usize, start_epoch: 
                 } else {
                     None
                 };
-                out.push_str(&format_strftime(tfmt, epoch_opt, start_epoch));
+                out.extend_from_slice(format_strftime(tfmt, epoch_opt, start_epoch).as_bytes());
                 i += 1 + close_rel + 2;
                 continue;
             }
@@ -5366,22 +6810,22 @@ fn format_bash_printf(fmt: &str, args: &[&str], arg_i: &mut usize, start_epoch: 
         } else {
             ""
         };
+        if spec == 'b' {
+            let (mut b_bytes, stop) = unescape_bash_bytes(arg, true, false);
+            if let Some(p) = precision {
+                b_bytes.truncate(p);
+            }
+            pad_printf_bytes(&mut out, &b_bytes, width, left_align, zero_pad);
+            if stop {
+                return out;
+            }
+            continue;
+        }
         let rendered = match spec {
             's' => {
                 let mut s = arg.to_owned();
                 if let Some(p) = precision {
                     s = s.chars().take(p).collect();
-                }
-                s
-            }
-            'b' => {
-                let (mut s, stop) = unescape_printf_str(arg, true);
-                if let Some(p) = precision {
-                    s = s.chars().take(p).collect();
-                }
-                if stop {
-                    out.push_str(&pad_printf(&s, width, left_align, false));
-                    return out;
                 }
                 s
             }
@@ -5448,29 +6892,42 @@ fn format_bash_printf(fmt: &str, args: &[&str], arg_i: &mut usize, start_epoch: 
             }
             _ => arg.to_owned(),
         };
-        if matches!(spec, 's' | 'b' | 'c' | 'f' | 'F') {
-            out.push_str(&pad_printf(&rendered, width, left_align, false));
+        if matches!(spec, 's' | 'c' | 'f' | 'F') {
+            pad_printf_bytes(&mut out, rendered.as_bytes(), width, left_align, zero_pad);
         } else {
-            out.push_str(&rendered);
+            out.extend_from_slice(rendered.as_bytes());
         }
     }
     out
 }
 
-fn pad_printf(s: &str, width: Option<usize>, left_align: bool, zero_pad: bool) -> String {
+fn pad_printf_bytes(
+    out: &mut Vec<u8>,
+    bytes: &[u8],
+    width: Option<usize>,
+    left_align: bool,
+    zero_pad: bool,
+) {
     let Some(w) = width else {
-        return s.to_owned();
+        out.extend_from_slice(bytes);
+        return;
     };
-    let len = s.chars().count();
+    let len = match std::str::from_utf8(bytes) {
+        Ok(s) => s.chars().count(),
+        Err(_) => bytes.len(),
+    };
     if len >= w {
-        return s.to_owned();
+        out.extend_from_slice(bytes);
+        return;
     }
-    let pad_ch = if zero_pad && !left_align { '0' } else { ' ' };
-    let pad: String = std::iter::repeat_n(pad_ch, w - len).collect();
+    let pad_byte = if zero_pad && !left_align { b'0' } else { b' ' };
+    let pad_len = w - len;
     if left_align {
-        format!("{s}{pad}")
+        out.extend_from_slice(bytes);
+        out.resize(out.len() + pad_len, pad_byte);
     } else {
-        format!("{pad}{s}")
+        out.resize(out.len() + pad_len, pad_byte);
+        out.extend_from_slice(bytes);
     }
 }
 
@@ -6137,5 +7594,313 @@ mod tests {
         assert_eq!(eval_stdout, "");
         assert_eq!(fs::read_to_string(&out_file).unwrap(), "txt_ok");
         let _ = fs::remove_file(&out_file);
+    }
+
+    #[test]
+    fn kill_builtin_lists_signals() {
+        let mut sh = ShellState::default();
+        sh.push_stdout_capture();
+        assert_eq!(sh.run_command("kill", &["-l"]).unwrap(), 0);
+        let list_out = sh.pop_stdout_capture();
+        assert!(
+            list_out.contains("SIGTERM") && list_out.contains("SIGHUP"),
+            "got: {list_out}"
+        );
+        sh.push_stdout_capture();
+        assert_eq!(sh.run_command("kill", &["-l", "15"]).unwrap(), 0);
+        assert_eq!(sh.pop_stdout_capture().trim(), "TERM");
+        #[cfg(unix)]
+        {
+            let pid_str = std::process::id().to_string();
+            assert_eq!(sh.run_command("kill", &["-0", &pid_str]).unwrap(), 0);
+            assert_eq!(
+                sh.run_pipeline_inherit_status(
+                    &[("kill", &["-l"]), ("grep", &["-q", "SIG"])],
+                    false
+                )
+                .unwrap(),
+                0
+            );
+            assert_eq!(
+                sh.run_pipeline_subst(&[("kill", &["-l"]), ("grep", &["-o", "SIGTERM"])])
+                    .unwrap(),
+                "SIGTERM"
+            );
+        }
+    }
+
+    #[test]
+    fn int_vars_read_array_targets_and_sourced_tls_data() {
+        let mut sh = ShellState::default();
+        assert_eq!(
+            sh.run_command("declare", &["-i", "TLS_NR_CIPHERS=0"])
+                .unwrap(),
+            0
+        );
+        sh.push_func("outer");
+        assert_eq!(sh.run_command("local", &["-i", "i=0"]).unwrap(), 0);
+        sh.append_var("i", "1");
+        sh.append_var("i", "1");
+        assert_eq!(sh.get_var("i"), Some("2"));
+
+        sh.push_func("inner");
+        assert_eq!(sh.run_command("local", &["-i", "i=99"]).unwrap(), 0);
+        assert_eq!(sh.get_var("i"), Some("99"));
+        sh.pop_func();
+
+        assert_eq!(sh.get_var("i"), Some("2"));
+        sh.set_var("TLS_NR_CIPHERS", "i");
+        assert_eq!(sh.get_var("TLS_NR_CIPHERS"), Some("2"));
+        sh.pop_func();
+        assert_eq!(sh.get_var("i"), None);
+
+        sh.set_var("i", "1");
+        sh.push_stdin_override(b"0x1301 - TLS_AES_256_GCM_SHA384\n".to_vec());
+        assert_eq!(
+            sh.run_command("read", &["hexc", "n", "TLS_CIPHER_OSSL_NAME[i]"])
+                .unwrap(),
+            0
+        );
+        assert_eq!(sh.get_var("hexc"), Some("0x1301"));
+        assert_eq!(
+            sh.get_array_elem("TLS_CIPHER_OSSL_NAME", 1),
+            "TLS_AES_256_GCM_SHA384"
+        );
+
+        let sourced = r#"
+readonly TLS13_CIPHER="
+13,01, 13,02"
+
+readonly -a TLS13_KEY_SHARES=(
+[0x15]="-----BEGIN EC PARAMETERS-----
+abc==
+-----END EC PARAMETERS-----"
+# [0x29]="commented_out
+[0x17]="key17"
+)
+
+names+=("Android 2.3.7")
+minDhBits+=(-1)
+warning+=("")
+"#;
+        assert_eq!(sh.eval_bash_str(sourced).unwrap(), 0);
+        assert_eq!(sh.get_var("TLS13_CIPHER"), Some("\n13,01, 13,02"));
+        assert_eq!(
+            sh.get_array_elem("TLS13_KEY_SHARES", 0x15),
+            "-----BEGIN EC PARAMETERS-----\nabc==\n-----END EC PARAMETERS-----"
+        );
+        assert_eq!(sh.get_array_elem("TLS13_KEY_SHARES", 0x17), "key17");
+        assert_eq!(sh.get_array_elem("TLS13_KEY_SHARES", 0x29), "");
+        assert_eq!(sh.get_array("names"), &["Android 2.3.7"]);
+        assert_eq!(sh.get_array("minDhBits"), &["-1"]);
+        assert_eq!(sh.get_array("warning"), &[""]);
+    }
+
+    #[test]
+    fn posix_char_classes_and_ere_leading_close_bracket() {
+        assert!(!pattern_match("*[![:ascii:]]*", "localhost"));
+        assert!(pattern_match("*[![:ascii:]]*", "café.example"));
+        assert!(pattern_match("[[:xdigit:]]*", "deadBEEF"));
+        assert!(!pattern_match("[[:xdigit:]]*", "xyz"));
+        assert_eq!(param_replace("ab\x07cd\n", "[[:cntrl:]]", "", true), "abcd");
+        assert!(pattern_match("[[:graph:]]", "!"));
+        assert!(!pattern_match("[[:graph:]]", " "));
+
+        let mut sh = ShellState::default();
+        assert!(sh.test_regex_match("localhost", "^[][a-zA-Z0-9.:-]+$"));
+        assert!(sh.test_regex_match("[::1]", "^[][a-zA-Z0-9.:-]+$"));
+        assert!(!sh.test_regex_match("bad host", "^[][a-zA-Z0-9.:-]+$"));
+        assert!(!sh.test_regex_match("abc", "^[^]a]+$"));
+        assert!(sh.test_regex_match("xyz", "^[^]a]+$"));
+        assert!(sh.test_regex_match("Hello", "[[:alpha:]]+"));
+        assert_eq!(
+            sh.get_var_or_env_checked("BASH_REMATCH", "test", 1),
+            "Hello"
+        );
+
+        let pid_str = sh.get_var_or_env_checked("$", "test", 1);
+        assert_eq!(pid_str, std::process::id().to_string());
+
+        sh.push_stdout_capture();
+        assert_eq!(sh.eval_bash_str("echo {1..5}").unwrap(), 0);
+        assert_eq!(sh.pop_stdout_capture(), "1 2 3 4 5");
+
+        assert_eq!(
+            sh.eval_bash_str("exec 42<>/dev/tcp/127.0.0.1/1 2>/dev/null")
+                .unwrap(),
+            1
+        );
+        assert_eq!(sh.eval_bash_str("exec 42<&-").unwrap(), 0);
+    }
+
+    #[test]
+    fn int_cmp_hex_arith_and_raw_printf_echo_bytes() {
+        assert!(test_int_lt("0x03", "0x04"));
+        assert!(test_int_eq("16#ff", "255"));
+        assert!(test_int_eq("1950-0", "1950"));
+        assert!(test_int_lt("1950-1945", "10"));
+        assert!(!test_int_eq("abc", "0"));
+        assert!(!test_int_lt("123abc", "200"));
+
+        let mut sh = ShellState::default();
+        sh.push_stdout_capture();
+        assert_eq!(
+            sh.run_command("printf", &["--", r"\xde\xad\xbe\xef%04ss", "15"])
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            sh.pop_stdout_capture_raw(),
+            b"\xde\xad\xbe\xef0015s".to_vec()
+        );
+
+        sh.push_stdout_capture();
+        assert_eq!(
+            sh.run_command("echo", &["-en", r"\xde\xad\0101"]).unwrap(),
+            0
+        );
+        assert_eq!(sh.pop_stdout_capture_raw(), b"\xde\xadA".to_vec());
+    }
+
+    #[test]
+    fn round5_redirect_order_anchors_bash_source_pwd_and_str_contains() {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let out_file = dir.join(format!("b2r_r5_out_{pid}.txt"));
+        let err_file = dir.join(format!("b2r_r5_err_{pid}.txt"));
+        let out_s = out_file.to_str().expect("utf8");
+        let err_s = err_file.to_str().expect("utf8");
+
+        let mut sh = ShellState::default();
+        assert!(!sh.get_var("PWD").unwrap_or("").is_empty());
+        assert!(!sh.get_array("BASH_SOURCE").is_empty());
+
+        // `2>&1 </dev/null >out 2>err`: 2>err overrides earlier 2>&1, nothing leaks to stdout capture.
+        sh.push_stdout_capture();
+        let rc = sh
+            .run_command_with_redirects(
+                "/bin/sh",
+                &["-c", "echo out_msg; echo err_msg >&2"],
+                &[],
+                &[
+                    RedirectSpec {
+                        fd: 2,
+                        mode: RedirectMode::DupOutput { target_fd: 1 },
+                    },
+                    RedirectSpec {
+                        fd: 0,
+                        mode: RedirectMode::Input("/dev/null"),
+                    },
+                    RedirectSpec {
+                        fd: 1,
+                        mode: RedirectMode::OutputTruncate(out_s),
+                    },
+                    RedirectSpec {
+                        fd: 2,
+                        mode: RedirectMode::OutputTruncate(err_s),
+                    },
+                ],
+            )
+            .expect("redirect order");
+        assert_eq!(rc, 0);
+        assert_eq!(sh.pop_stdout_capture_raw(), Vec::<u8>::new());
+        assert_eq!(fs::read_to_string(&out_file).unwrap(), "out_msg\n");
+        assert_eq!(fs::read_to_string(&err_file).unwrap(), "err_msg\n");
+
+        // Free fn `run_command_with_redirects` follows the exact same order.
+        let status = run_command_with_redirects(
+            "/bin/sh",
+            &["-c", "echo out2; echo err2 >&2"],
+            &[],
+            &[
+                RedirectSpec {
+                    fd: 2,
+                    mode: RedirectMode::DupOutput { target_fd: 1 },
+                },
+                RedirectSpec {
+                    fd: 1,
+                    mode: RedirectMode::OutputTruncate(out_s),
+                },
+                RedirectSpec {
+                    fd: 2,
+                    mode: RedirectMode::OutputTruncate(err_s),
+                },
+            ],
+        )
+        .expect("free redirect order");
+        assert!(status.success());
+        assert_eq!(fs::read_to_string(&out_file).unwrap(), "out2\n");
+        assert_eq!(fs::read_to_string(&err_file).unwrap(), "err2\n");
+        let _ = fs::remove_file(&out_file);
+        let _ = fs::remove_file(&err_file);
+
+        // Prefix/suffix anchors + literal backslash-escaped pattern
+        assert_eq!(
+            param_replace_anchored("a3b3", "3", "", false, "prefix"),
+            "a3b3"
+        );
+        assert_eq!(
+            param_replace_anchored("3a3b", "3", "", false, "prefix"),
+            "a3b"
+        );
+        assert_eq!(
+            param_replace_anchored("a3b3", "3", "X", false, "suffix"),
+            "a3bX"
+        );
+        assert_eq!(
+            param_replace_anchored("foo{\\\"bar", "{\\\\\"", "\" \"", true, "none"),
+            "foo\" \"bar"
+        );
+        let big = "\\x0\\".repeat(500);
+        assert_eq!(
+            param_replace_anchored(&big, "\\\\x0\\\\", "\\x00\\", true, "none"),
+            "\\x00\\".repeat(500)
+        );
+        let ciphers = "ECDHE-RSA-AES128-SHA256 AES256-SHA RC4-MD5 ".repeat(200);
+        let stripped = param_replace_anchored(&ciphers, "*RC4-[A-Z0-9]* ", "", true, "none");
+        assert!(!stripped.contains("RC4-MD5"));
+        assert_eq!(
+            param_replace_anchored("TLSv1.2 ECDHE C67", "[cC][67]", "XX", true, "none"),
+            "TLSv1.2 ECDHE XX7"
+        );
+        assert_eq!(param_replace_anchored("ab", "*", "X", true, "none"), "X");
+
+        sh.append_array_elem("kx", 0, "Kx=ECDH");
+        sh.append_array_elem("kx", 0, " 253");
+        assert_eq!(sh.get_array("kx"), vec!["Kx=ECDH 253"]);
+
+        sh.push_func_with_args("lets_roll", &[]);
+        sh.set_local_var_eval("ret", "1".to_owned());
+        sh.int_vars.insert("ret".to_owned());
+        sh.push_func_with_args("sslv2_sockets", &[]);
+        sh.set_local_var("ret", "");
+        assert_eq!(sh.get_var("ret"), Some(""));
+        sh.pop_func();
+        assert_eq!(sh.get_var("ret"), Some("1"));
+        assert!(sh.int_vars.contains("ret"));
+        sh.pop_func();
+
+        let mark = sh.proc_subst_mark();
+        let ps_path = sh.create_proc_subst_file(b"CERT_DATA\n").unwrap();
+        assert_eq!(fs::read_to_string(&ps_path).unwrap(), "CERT_DATA\n");
+        sh.cleanup_proc_subst(mark);
+        assert!(!std::path::Path::new(&ps_path).exists());
+
+        // Fast-path `param_trim` checks (`literal`, `*lit`, `lit*`)
+        assert_eq!(param_trim("a=b=c", "*=", false, false), "b=c");
+        assert_eq!(param_trim("a=b=c", "*=", false, true), "c");
+        assert_eq!(param_trim("a=b=c", "=*", true, false), "a=b");
+        assert_eq!(param_trim("a=b=c", "=*", true, true), "a");
+        assert_eq!(param_trim("abc", "*", false, false), "abc");
+        assert_eq!(param_trim("abc", "*", false, true), "");
+        assert_eq!(param_trim("abc", "*", true, false), "abc");
+        assert_eq!(param_trim("abc", "*", true, true), "");
+        assert_eq!(param_trim("a*b", "a\\*", false, false), "b");
+
+        // Quoted =~ literal substring match + BASH_REMATCH update
+        assert!(sh.test_str_contains("TLS Web Server Authentication", "Web Server"));
+        assert_eq!(sh.get_array("BASH_REMATCH"), vec!["Web Server"]);
+        assert!(!sh.test_str_contains("TLS Client", "a.*b"));
+        assert!(sh.get_array("BASH_REMATCH").is_empty());
     }
 }

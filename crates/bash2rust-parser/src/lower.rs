@@ -2,9 +2,10 @@
 
 use bash2rust_ir::{
     AndOrItem, AndOrStmt, ArithExpr, ArithForStmt, ArrayItem, AssignTarget, AssignValue,
-    Assignment, Block, CaseItem, CaseModifyMode, CaseStmt, CommandCall, ElifBranch, ForStmt,
-    FunctionDef, IfStmt, IrProgram, LogicalOp, LoopKind, LoopStmt, ParamExpansionOp, PipelineStmt,
-    Redirect, RedirectKind, SourcePos, SourceSpan, Stmt, TestStmt, VarQualifier, Word, WordPart,
+    Assignment, BackgroundStmt, Block, CaseItem, CaseModifyMode, CaseStmt, CommandCall, ElifBranch,
+    ForStmt, FunctionDef, IfStmt, IrProgram, LogicalOp, LoopKind, LoopStmt, ParamExpansionOp,
+    PipelineStmt, Redirect, RedirectKind, SourcePos, SourceSpan, Stmt, TestStmt, VarQualifier,
+    Word, WordPart,
 };
 use brush_parser::{ast, SourcePosition, SourceSpan as BrushSourceSpan};
 
@@ -41,11 +42,72 @@ fn lower_span(span: &BrushSourceSpan) -> SourceSpan {
     }
 }
 
-fn lower_word(word: &ast::Word) -> Word {
-    let (parts, has_quotes, part_quoted) = parse_word_parts(&word.value);
+fn recover_matching_source_slice(raw: &str, candidate: &str) -> Option<String> {
+    if candidate.len() > raw.len()
+        && !candidate.contains("\\\n")
+        && !candidate.contains("\\\r\n")
+        && candidate
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .eq(raw.chars().filter(|c| !c.is_whitespace()))
+    {
+        Some(candidate.to_owned())
+    } else {
+        None
+    }
+}
+
+fn resolve_word_raw_with_assign<'a>(
+    word: &'a ast::Word,
+    assign_loc: Option<&BrushSourceSpan>,
+) -> std::borrow::Cow<'a, str> {
+    // brush_parser collapses consecutive unquoted spaces inside `${...}` (e.g.
+    // `${SHOW_EACH_C:+  %-0s}` -> `${SHOW_EACH_C:+ %-0s}`) while preserving the
+    // exact byte span in `word.loc` (or `assign.loc` for scalar assignment RHS).
+    if word.value.contains("${") {
+        if let Some(span) = &word.loc {
+            if let Some(raw) = crate::with_current_source_slice(span, |slice| {
+                recover_matching_source_slice(&word.value, slice)
+            }) {
+                return std::borrow::Cow::Owned(raw);
+            }
+        } else if let Some(a_span) = assign_loc {
+            if let Some(raw) = crate::with_current_source_slice(a_span, |slice| {
+                let (_, rhs) = slice.split_once('=')?;
+                recover_matching_source_slice(&word.value, rhs)
+            }) {
+                return std::borrow::Cow::Owned(raw);
+            }
+        }
+    }
+    std::borrow::Cow::Borrowed(word.value.as_str())
+}
+
+fn resolve_word_raw(word: &ast::Word) -> std::borrow::Cow<'_, str> {
+    resolve_word_raw_with_assign(word, None)
+}
+
+fn lower_word_with_raw(word: &ast::Word, raw: std::borrow::Cow<'_, str>) -> Word {
+    let (parts, has_quotes, part_quoted) = parse_word_parts(&raw);
     Word {
-        raw: word.value.clone(),
+        raw: raw.into_owned(),
         span: word.loc.as_ref().map(lower_span),
+        parts,
+        has_quotes,
+        part_quoted,
+    }
+}
+
+fn lower_word(word: &ast::Word) -> Word {
+    lower_word_with_raw(word, resolve_word_raw(word))
+}
+
+/// Parses an arithmetic expression raw string for `$VAR`, `${...}`, `$(...)`, and `$((...))` pre-expansion.
+pub fn parse_arith_word(raw: &str) -> Word {
+    let (parts, has_quotes, part_quoted) = parse_heredoc_parts(raw);
+    Word {
+        raw: raw.to_owned(),
+        span: None,
         parts,
         has_quotes,
         part_quoted,
@@ -54,7 +116,8 @@ fn lower_word(word: &ast::Word) -> Word {
 
 fn lower_word_with_braces(word: &ast::Word) -> Vec<Word> {
     let span = word.loc.as_ref().map(lower_span);
-    expand_braces_raw(&word.value)
+    let resolved = resolve_word_raw(word);
+    expand_braces_raw(&resolved)
         .into_iter()
         .map(|raw| {
             let (parts, has_quotes, part_quoted) = parse_word_parts(&raw);
@@ -299,9 +362,63 @@ fn parse_param_pattern_parts(raw: &str, in_double_quote: bool) -> (Vec<WordPart>
     parse_word_parts_impl(raw, in_double_quote, true)
 }
 
+fn parse_heredoc_parts(raw: &str) -> (Vec<WordPart>, bool, Vec<bool>) {
+    let bytes = raw.as_bytes();
+    let mut parts: Vec<WordPart> = Vec::new();
+    let mut part_quoted: Vec<bool> = Vec::new();
+    let mut literal_buf = String::new();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if next == b'\n' {
+                i += 2;
+            } else if matches!(next, b'\\' | b'$' | b'`') {
+                literal_buf.push(next as char);
+                i += 2;
+            } else {
+                let ch = raw[i + 1..].chars().next().expect("valid char");
+                literal_buf.push('\\');
+                literal_buf.push(ch);
+                i += 1 + ch.len_utf8();
+            }
+        } else if b == b'$' && i + 1 < bytes.len() {
+            if !literal_buf.is_empty() {
+                flush_literal(&mut literal_buf, &mut parts);
+                part_quoted.push(true);
+            }
+            if let Some(next_idx) =
+                try_parse_dollar(raw, bytes, i, &mut literal_buf, &mut parts, true)
+            {
+                part_quoted.push(true);
+                i = next_idx;
+            } else {
+                literal_buf.push('$');
+                i += 1;
+            }
+        } else {
+            let ch = raw[i..].chars().next().expect("valid char");
+            literal_buf.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+
+    if !literal_buf.is_empty() {
+        flush_literal(&mut literal_buf, &mut parts);
+        part_quoted.push(true);
+    }
+    if parts.is_empty() {
+        parts.push(WordPart::Literal(String::new()));
+        part_quoted.push(true);
+    }
+    (parts, true, part_quoted)
+}
+
 fn push_glob_escaped(dst: &mut String, s: &str) {
     for ch in s.chars() {
-        if matches!(ch, '*' | '?' | '[' | ']') {
+        if matches!(ch, '*' | '?' | '[' | ']' | '\\') {
             dst.push('\\');
         }
         dst.push(ch);
@@ -314,6 +431,7 @@ fn parse_word_parts_impl(
     escape_quoted_glob: bool,
 ) -> (Vec<WordPart>, bool, Vec<bool>) {
     if !in_double_quote
+        && !escape_quoted_glob
         && raw.len() >= 2
         && raw.starts_with('\'')
         && raw.ends_with('\'')
@@ -353,7 +471,7 @@ fn parse_word_parts_impl(
                     i += 1;
                 } else {
                     let ch = raw[i..].chars().next().expect("valid char");
-                    if escape_quoted_glob && matches!(ch, '*' | '?' | '[' | ']') {
+                    if escape_quoted_glob && matches!(ch, '*' | '?' | '[' | ']' | '\\') {
                         literal_buf.push('\\');
                         found_special = true;
                     }
@@ -369,13 +487,22 @@ fn parse_word_parts_impl(
                 } else if b == b'\\' && i + 1 < bytes.len() {
                     let next = bytes[i + 1];
                     if matches!(next, b'"' | b'\\' | b'$' | b'`' | b'\n') {
+                        if escape_quoted_glob && next == b'\\' {
+                            literal_buf.push('\\');
+                        }
                         literal_buf.push(next as char);
                         literal_quoted = true;
                         found_special = true;
                         i += 2;
                     } else {
+                        if escape_quoted_glob {
+                            literal_buf.push('\\');
+                        }
                         literal_buf.push('\\');
                         let ch = raw[i + 1..].chars().next().expect("valid char");
+                        if escape_quoted_glob && matches!(ch, '*' | '?' | '[' | ']' | '\\') {
+                            literal_buf.push('\\');
+                        }
                         literal_buf.push(ch);
                         literal_quoted = true;
                         i += 1 + ch.len_utf8();
@@ -412,6 +539,10 @@ fn parse_word_parts_impl(
                     }
                 } else {
                     let ch = raw[i..].chars().next().expect("valid char");
+                    if escape_quoted_glob && matches!(ch, '*' | '?' | '[' | ']' | '\\') {
+                        literal_buf.push('\\');
+                        found_special = true;
+                    }
                     literal_buf.push(ch);
                     literal_quoted = true;
                     i += ch.len_utf8();
@@ -426,7 +557,7 @@ fn parse_word_parts_impl(
                     state = QuoteState::SingleQuoted;
                     has_quotes = true;
                     quote_segments += 1;
-                    if quote_segments > 1 || i > 0 {
+                    if escape_quoted_glob || quote_segments > 1 || i > 0 {
                         found_special = true;
                     }
                     i += 1;
@@ -438,7 +569,7 @@ fn parse_word_parts_impl(
                     state = QuoteState::DoubleQuoted;
                     has_quotes = true;
                     quote_segments += 1;
-                    if quote_segments > 1 || i > 0 {
+                    if escape_quoted_glob || quote_segments > 1 || i > 0 {
                         found_special = true;
                     }
                     i += 1;
@@ -448,11 +579,24 @@ fn parse_word_parts_impl(
                         part_quoted.push(false);
                     }
                     let ch = raw[i + 1..].chars().next().expect("valid char");
+                    if escape_quoted_glob && matches!(ch, '*' | '?' | '[' | ']' | '\\') {
+                        literal_buf.push('\\');
+                    }
                     literal_buf.push(ch);
                     literal_quoted = true;
                     has_quotes = true;
                     found_special = true;
                     i += 1 + ch.len_utf8();
+                } else if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    if !literal_buf.is_empty() && !literal_quoted {
+                        flush_literal(&mut literal_buf, &mut parts);
+                        part_quoted.push(false);
+                    }
+                    state = QuoteState::DoubleQuoted;
+                    has_quotes = true;
+                    quote_segments += 1;
+                    found_special = true;
+                    i += 2;
                 } else if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
                     if !literal_buf.is_empty() && !literal_quoted {
                         flush_literal(&mut literal_buf, &mut parts);
@@ -538,12 +682,68 @@ fn parse_word_parts_impl(
 fn split_replace_parts(s: &str) -> (String, String) {
     let bytes = s.as_bytes();
     let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut brace_depth = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+            } else if b == b'"' {
+                in_double = false;
+                i += 1;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
             i += 2;
             continue;
         }
-        if bytes[i] == b'/' {
+        if b == b'\'' {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_double = true;
+            i += 1;
+            continue;
+        }
+        if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else if bytes[i] == b'\'' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            brace_depth += 1;
+            i += 2;
+            continue;
+        }
+        if b == b'}' && brace_depth > 0 {
+            brace_depth -= 1;
+            i += 1;
+            continue;
+        }
+        if b == b'/' && brace_depth == 0 {
             return (s[..i].to_owned(), s[i + 1..].to_owned());
         }
         i += 1;
@@ -551,11 +751,62 @@ fn split_replace_parts(s: &str) -> (String, String) {
     (s.to_owned(), String::new())
 }
 
+fn parse_replace_pattern_and_repl(
+    rest_s: &str,
+    replace_all: bool,
+) -> (Word, Word, bash2rust_ir::ReplaceAnchor) {
+    let (pat_raw, repl_raw) = split_replace_parts(rest_s);
+    let (anchor, pat_unanchored) = if !replace_all {
+        if let Some(p) = pat_raw.strip_prefix('#') {
+            (bash2rust_ir::ReplaceAnchor::Prefix, p)
+        } else if let Some(p) = pat_raw.strip_prefix('%') {
+            (bash2rust_ir::ReplaceAnchor::Suffix, p)
+        } else {
+            (bash2rust_ir::ReplaceAnchor::None, pat_raw.as_str())
+        }
+    } else {
+        (bash2rust_ir::ReplaceAnchor::None, pat_raw.as_str())
+    };
+    let pat_clean = unescape_param_pattern(pat_unanchored);
+    let (pp, phq, ppq) = parse_param_pattern_parts(pat_unanchored, false);
+    let (rp, rhq, rpq) = parse_word_parts_in_context(&repl_raw, false);
+    (
+        Word {
+            raw: pat_clean,
+            span: None,
+            parts: pp,
+            has_quotes: phq,
+            part_quoted: ppq,
+        },
+        Word {
+            raw: repl_raw,
+            span: None,
+            parts: rp,
+            has_quotes: rhq,
+            part_quoted: rpq,
+        },
+        anchor,
+    )
+}
+
 fn unescape_param_pattern(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let bytes = s.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            out.push('\'');
+            i += 1;
+            while i < bytes.len() {
+                let ch = s[i..].chars().next().expect("valid char");
+                out.push(ch);
+                i += ch.len_utf8();
+                if ch == '\'' {
+                    break;
+                }
+            }
+            continue;
+        }
         if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
             out.push_str("$'");
             i += 2;
@@ -581,7 +832,7 @@ fn unescape_param_pattern(s: &str) -> String {
             let next = s[i + 1..].chars().next().expect("valid char");
             if matches!(
                 next,
-                '#' | '%' | '/' | '*' | '?' | '[' | ']' | '\\' | '\'' | '"' | '{' | '}' | ';'
+                '#' | '%' | '/' | '{' | '}' | ';' | '(' | ')' | ' ' | ':' | '='
             ) {
                 out.push(next);
             } else {
@@ -844,29 +1095,16 @@ fn try_parse_dollar(
             {
                 if is_simple_var_ref(arr_name) {
                     let (replace_all, rest_s) = after_slash;
-                    let (pat_raw, repl_raw) = split_replace_parts(rest_s);
-                    let pat_clean = unescape_param_pattern(&pat_raw);
-                    let (pp, phq, ppq) = parse_param_pattern_parts(&pat_clean, in_double_quote);
-                    let (rp, rhq, rpq) = parse_word_parts_in_context(&repl_raw, in_double_quote);
+                    let (pattern, replacement, anchor) =
+                        parse_replace_pattern_and_repl(rest_s, replace_all);
                     flush_literal(literal_buf, parts);
                     parts.push(WordPart::ParamExpansion {
                         name: arr_name.to_owned(),
                         op: ParamExpansionOp::ArrayReplace {
-                            pattern: Box::new(Word {
-                                raw: pat_clean,
-                                span: None,
-                                parts: pp,
-                                has_quotes: phq,
-                                part_quoted: ppq,
-                            }),
-                            replacement: Box::new(Word {
-                                raw: repl_raw,
-                                span: None,
-                                parts: rp,
-                                has_quotes: rhq,
-                                part_quoted: rpq,
-                            }),
+                            pattern: Box::new(pattern),
+                            replacement: Box::new(replacement),
                             replace_all,
+                            anchor,
                         },
                     });
                     return Some(close_idx + 1);
@@ -968,32 +1206,17 @@ fn try_parse_dollar(
                                 .map(|r| (true, r))
                                 .or_else(|| rest.strip_prefix('/').map(|r| (false, r)))
                             {
-                                let (pat_raw, repl_raw) = split_replace_parts(after_slash);
-                                let pat_clean = unescape_param_pattern(&pat_raw);
-                                let (pp, phq, ppq) =
-                                    parse_param_pattern_parts(&pat_clean, in_double_quote);
-                                let (rp, rhq, rpq) =
-                                    parse_word_parts_in_context(&repl_raw, in_double_quote);
+                                let (pattern, replacement, anchor) =
+                                    parse_replace_pattern_and_repl(after_slash, replace_all);
                                 flush_literal(literal_buf, parts);
                                 parts.push(WordPart::ParamExpansion {
                                     name: name.to_owned(),
                                     op: ParamExpansionOp::ArrayElemReplace {
                                         index,
-                                        pattern: Box::new(Word {
-                                            raw: pat_clean,
-                                            span: None,
-                                            parts: pp,
-                                            has_quotes: phq,
-                                            part_quoted: ppq,
-                                        }),
-                                        replacement: Box::new(Word {
-                                            raw: repl_raw,
-                                            span: None,
-                                            parts: rp,
-                                            has_quotes: rhq,
-                                            part_quoted: rpq,
-                                        }),
+                                        pattern: Box::new(pattern),
+                                        replacement: Box::new(replacement),
                                         replace_all,
+                                        anchor,
                                     },
                                 });
                                 return Some(close_idx + 1);
@@ -1146,30 +1369,16 @@ fn try_parse_dollar(
                         .map(|r| (true, r))
                         .or_else(|| rest.strip_prefix('/').map(|r| (false, r)))
                     {
-                        let (pat_raw, repl_raw) = split_replace_parts(after_slash);
-                        let pat_clean = unescape_param_pattern(&pat_raw);
-                        let (pp, phq, ppq) = parse_param_pattern_parts(&pat_clean, in_double_quote);
-                        let (rp, rhq, rpq) =
-                            parse_word_parts_in_context(&repl_raw, in_double_quote);
+                        let (pattern, replacement, anchor) =
+                            parse_replace_pattern_and_repl(after_slash, replace_all);
                         flush_literal(literal_buf, parts);
                         parts.push(WordPart::ParamExpansion {
                             name: name.to_owned(),
                             op: ParamExpansionOp::Replace {
-                                pattern: Box::new(Word {
-                                    raw: pat_clean,
-                                    span: None,
-                                    parts: pp,
-                                    has_quotes: phq,
-                                    part_quoted: ppq,
-                                }),
-                                replacement: Box::new(Word {
-                                    raw: repl_raw,
-                                    span: None,
-                                    parts: rp,
-                                    has_quotes: rhq,
-                                    part_quoted: rpq,
-                                }),
+                                pattern: Box::new(pattern),
+                                replacement: Box::new(replacement),
                                 replace_all,
+                                anchor,
                             },
                         });
                         return Some(close_idx + 1);
@@ -1269,7 +1478,7 @@ fn try_parse_dollar(
         return Some(end);
     }
 
-    if next.is_ascii_digit() || matches!(next, b'@' | b'*' | b'#' | b'?') {
+    if next.is_ascii_digit() || matches!(next, b'@' | b'*' | b'#' | b'?' | b'!' | b'$') {
         let var_name = &raw[i + 1..i + 2];
         flush_literal(literal_buf, parts);
         parts.push(WordPart::VarRef(var_name.to_owned()));
@@ -1328,22 +1537,58 @@ fn find_matching_bracket(bytes: &[u8], mut i: usize) -> Option<usize> {
 }
 
 fn find_matching_brace(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut depth = 1usize;
     let mut idx = start;
+    let mut in_single = false;
+    let mut in_double = false;
     while idx < bytes.len() {
-        match bytes[idx] {
+        let b = bytes[idx];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            idx += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' && idx + 1 < bytes.len() {
+                idx += 2;
+            } else if b == b'"' {
+                in_double = false;
+                idx += 1;
+            } else if b == b'$' && idx + 1 < bytes.len() && bytes[idx + 1] == b'{' {
+                idx = find_matching_brace(bytes, idx + 2)? + 1;
+            } else {
+                idx += 1;
+            }
+            continue;
+        }
+        match b {
             b'\\' if idx + 1 < bytes.len() => idx += 2,
-            b'{' => {
-                depth += 1;
+            b'\'' => {
+                in_single = true;
                 idx += 1;
             }
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(idx);
+            b'"' => {
+                in_double = true;
+                idx += 1;
+            }
+            b'$' if idx + 1 < bytes.len() && bytes[idx + 1] == b'\'' => {
+                idx += 2;
+                while idx < bytes.len() {
+                    if bytes[idx] == b'\\' && idx + 1 < bytes.len() {
+                        idx += 2;
+                    } else if bytes[idx] == b'\'' {
+                        idx += 1;
+                        break;
+                    } else {
+                        idx += 1;
+                    }
                 }
-                idx += 1;
             }
+            b'$' if idx + 1 < bytes.len() && bytes[idx + 1] == b'{' => {
+                idx = find_matching_brace(bytes, idx + 2)? + 1;
+            }
+            b'}' => return Some(idx),
             _ => idx += 1,
         }
     }
@@ -1360,7 +1605,7 @@ fn is_simple_var_ref(name: &str) -> bool {
     if name.is_empty() {
         return false;
     }
-    if matches!(name, "@" | "*" | "#" | "?") {
+    if matches!(name, "@" | "*" | "#" | "?" | "!" | "$") {
         return true;
     }
     if name.chars().all(|c| c.is_ascii_digit()) {
@@ -1424,7 +1669,15 @@ fn lower_arith(expr: &ast::UnexpandedArithmeticExpr) -> ArithExpr {
 fn lower_compound_list(list: &ast::CompoundList) -> Vec<Stmt> {
     list.0
         .iter()
-        .map(|item| lower_and_or_list(&item.0))
+        .map(|item| {
+            let stmt = lower_and_or_list(&item.0);
+            match item.1 {
+                ast::SeparatorOperator::Async => Stmt::Background(BackgroundStmt {
+                    inner: Box::new(stmt),
+                }),
+                ast::SeparatorOperator::Sequence => stmt,
+            }
+        })
         .collect()
 }
 
@@ -1691,6 +1944,13 @@ fn lower_simple_command(simple: &ast::SimpleCommand) -> Stmt {
         }
     }
 
+    let is_decl_builtin = simple.word_or_name.as_ref().is_some_and(|w| {
+        matches!(
+            w.value.as_str(),
+            "local" | "declare" | "typeset" | "export" | "readonly"
+        )
+    });
+
     if let Some(suffix) = &simple.suffix {
         for item in &suffix.0 {
             match item {
@@ -1699,13 +1959,36 @@ fn lower_simple_command(simple: &ast::SimpleCommand) -> Stmt {
                     raw_arg_words.push(word.clone());
                 }
                 ast::CommandPrefixOrSuffixItem::AssignmentWord(_, word) => {
-                    args.extend(lower_word_with_braces(word));
+                    let mut lowered = lower_word_with_braces(word);
+                    if is_decl_builtin {
+                        for w in &mut lowered {
+                            w.has_quotes = true;
+                        }
+                    }
+                    args.extend(lowered);
                     raw_arg_words.push(word.clone());
                 }
                 ast::CommandPrefixOrSuffixItem::IoRedirect(redir) => {
                     lower_io_redirects(redir, &mut redirects);
                 }
-                _ => {}
+                ast::CommandPrefixOrSuffixItem::ProcessSubstitution(kind, subshell_cmd) => {
+                    let stmts = lower_compound_list(&subshell_cmd.list);
+                    let inner_stmt = if stmts.len() == 1 {
+                        stmts.into_iter().next().unwrap()
+                    } else {
+                        Stmt::Block(Block::new(stmts))
+                    };
+                    args.push(Word {
+                        raw: format!("{subshell_cmd}"),
+                        span: None,
+                        parts: vec![WordPart::ProcessSubst {
+                            read: matches!(kind, ast::ProcessSubstitutionKind::Read),
+                            stmt: Box::new(inner_stmt),
+                        }],
+                        has_quotes: true,
+                        part_quoted: vec![true],
+                    });
+                }
             }
         }
     }
@@ -1819,11 +2102,14 @@ fn lower_io_redirect(redir: &ast::IoRedirect) -> Option<Redirect> {
                     .collect();
             }
             let target = if doc.requires_expansion {
-                let mut w = doc.doc.clone();
-                w.value = body_text;
-                let mut lowered = lower_word(&w);
-                lowered.has_quotes = true;
-                lowered
+                let (parts, has_quotes, part_quoted) = parse_heredoc_parts(&body_text);
+                Word {
+                    raw: body_text,
+                    span: doc.doc.loc.as_ref().map(lower_span),
+                    parts,
+                    has_quotes,
+                    part_quoted,
+                }
             } else {
                 Word {
                     raw: body_text.clone(),
@@ -1889,7 +2175,7 @@ fn lower_io_redirect(redir: &ast::IoRedirect) -> Option<Redirect> {
                     }
                     ast::IoFileRedirectTarget::Filename(w) => Some(Redirect {
                         fd: fd_u32,
-                        kind: RedirectKind::Input,
+                        kind: RedirectKind::ReadWrite,
                         target: lower_word(w),
                         proc_subst: None,
                     }),
@@ -1918,6 +2204,35 @@ fn lower_io_redirect(redir: &ast::IoRedirect) -> Option<Redirect> {
                             target: empty_word(format!("{subshell_cmd}")),
                             proc_subst: Some(Box::new(inner_stmt)),
                         })
+                    }
+                    _ => None,
+                },
+                ast::IoFileRedirectKind::DuplicateInput => match target {
+                    ast::IoFileRedirectTarget::Fd(t) => {
+                        u32::try_from(*t).ok().map(|target_fd| Redirect {
+                            fd: fd_u32,
+                            kind: RedirectKind::DupInput { target_fd },
+                            target: empty_word(target_fd.to_string()),
+                            proc_subst: None,
+                        })
+                    }
+                    ast::IoFileRedirectTarget::Duplicate(w) => {
+                        let trimmed = w.value.trim();
+                        if trimmed == "-" {
+                            Some(Redirect {
+                                fd: fd_u32,
+                                kind: RedirectKind::CloseFd,
+                                target: lower_word(w),
+                                proc_subst: None,
+                            })
+                        } else {
+                            trimmed.parse::<u32>().ok().map(|target_fd| Redirect {
+                                fd: fd_u32,
+                                kind: RedirectKind::DupInput { target_fd },
+                                target: lower_word(w),
+                                proc_subst: None,
+                            })
+                        }
                     }
                     _ => None,
                 },
@@ -1950,7 +2265,6 @@ fn lower_io_redirect(redir: &ast::IoRedirect) -> Option<Redirect> {
                     }
                     _ => None,
                 },
-                _ => None,
             }
         }
         _ => None,
@@ -1967,7 +2281,10 @@ fn lower_assignment(assign: &ast::Assignment, qualifier: VarQualifier) -> Assign
     };
 
     let value = match &assign.value {
-        ast::AssignmentValue::Scalar(word) => AssignValue::Scalar(lower_word(word)),
+        ast::AssignmentValue::Scalar(word) => {
+            let raw = resolve_word_raw_with_assign(word, Some(&assign.loc));
+            AssignValue::Scalar(lower_word_with_raw(word, raw))
+        }
         ast::AssignmentValue::Array(items) => AssignValue::Array(
             items
                 .iter()

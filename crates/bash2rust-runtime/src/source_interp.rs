@@ -150,37 +150,264 @@ impl ShellState {
                 continue;
             }
 
-            // Array assignment: `name=( ... )` (single-line or multi-line)
-            if let Some(eq_pos) = trimmed.find("=(") {
-                let lhs = trimmed[..eq_pos].trim();
-                let is_valid_name =
-                    !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-                if is_valid_name {
-                    let mut acc = trimmed[eq_pos + 2..].to_owned();
-                    let mut closed = acc.contains(')');
-                    while !closed && idx + 1 < lines.len() {
-                        idx += 1;
-                        acc.push(' ');
-                        acc.push_str(lines[idx].trim());
-                        if acc.contains(')') {
-                            closed = true;
+            let (logical_stmt, next_idx) = collect_logical_statement(lines, idx);
+            idx = next_idx;
+            let stmt_trimmed = logical_stmt.trim();
+            if stmt_trimmed.is_empty() || stmt_trimmed.starts_with('#') {
+                continue;
+            }
+
+            if self.try_exec_sourced_array_assign(stmt_trimmed)? {
+                continue;
+            }
+
+            if let Some(rc) = self.exec_sourced_simple(stmt_trimmed)? {
+                return Ok(Some(rc));
+            }
+        }
+        Ok(None)
+    }
+
+    fn try_exec_sourced_array_assign(&mut self, stmt: &str) -> RuntimeResult<bool> {
+        let mut rest = stmt.trim();
+        let mut decl_cmd: Option<&str> = None;
+        let mut is_assoc = false;
+        let mut is_int = false;
+        let mut is_local = false;
+
+        for kw in ["readonly", "declare", "typeset", "local", "export"] {
+            if let Some(after) = rest.strip_prefix(kw) {
+                if after.starts_with(char::is_whitespace) {
+                    decl_cmd = Some(kw);
+                    is_local = kw == "local";
+                    rest = after.trim_start();
+                    while rest.starts_with('-') || rest.starts_with('+') {
+                        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+                        let flag = &rest[..end];
+                        if flag.starts_with('-') {
+                            if flag.contains('A') {
+                                is_assoc = true;
+                            }
+                            if flag.contains('i') {
+                                is_int = true;
+                            }
                         }
+                        rest = rest[end..].trim_start();
                     }
-                    let inner = acc.split(')').next().unwrap_or("");
-                    let items = self.parse_sourced_tokens(inner);
-                    self.set_array(lhs, items);
-                    self.set_status(0);
-                    idx += 1;
+                    break;
+                }
+            }
+        }
+        let _ = decl_cmd;
+
+        let Some(eq_pos) = rest.find('=') else {
+            return Ok(false);
+        };
+        let after_eq = rest[eq_pos + 1..].trim_start();
+        if !(after_eq.starts_with('(') && rest.ends_with(')')) {
+            return Ok(false);
+        }
+        let raw_lhs = rest[..eq_pos].trim();
+        let (lhs, append) = if let Some(stripped) = raw_lhs.strip_suffix('+') {
+            (stripped.trim(), true)
+        } else {
+            (raw_lhs, false)
+        };
+        let is_valid_name = !lhs.is_empty()
+            && lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && !lhs.as_bytes()[0].is_ascii_digit();
+        if !is_valid_name {
+            return Ok(false);
+        }
+
+        if is_local {
+            self.snapshot_local_binding(lhs);
+        }
+        if is_int {
+            self.int_vars.insert(lhs.to_owned());
+        }
+
+        let inner_start = eq_pos + 1 + (rest[eq_pos + 1..].len() - after_eq.len()) + 1;
+        let inner = &rest[inner_start..rest.len() - 1];
+        let parsed_items = self.parse_sourced_array_items(inner);
+        let has_keyed = parsed_items.iter().any(|(_, is_keyed)| *is_keyed);
+
+        if !has_keyed && !is_assoc && !self.is_assoc_array(lhs) {
+            let values: Vec<String> = parsed_items.into_iter().map(|(v, _)| v).collect();
+            if append {
+                self.append_array(lhs, values);
+            } else {
+                self.set_array(lhs, values);
+            }
+        } else {
+            if is_assoc && !append {
+                self.assoc_arrays.insert(lhs.to_owned(), Vec::new());
+            } else if !is_assoc && !self.is_assoc_array(lhs) && !append {
+                self.set_array(lhs, Vec::new());
+            }
+            let use_assoc = is_assoc || self.is_assoc_array(lhs);
+            let mut next_idx = if append { self.array_len(lhs) } else { 0 };
+            for (item, is_keyed) in parsed_items {
+                if is_keyed {
+                    if let Some((raw_k, val)) = item[1..].split_once("]=") {
+                        if use_assoc {
+                            self.set_assoc_elem(lhs, raw_k.to_owned(), val.to_owned());
+                        } else {
+                            let idx = self.eval_arith(raw_k).max(0) as usize;
+                            self.set_array_elem(lhs, idx, val.to_owned());
+                            next_idx = idx + 1;
+                        }
+                        continue;
+                    }
+                }
+                if use_assoc {
+                    self.set_assoc_elem(lhs, next_idx.to_string(), item);
+                } else {
+                    self.set_array_elem(lhs, next_idx, item);
+                }
+                next_idx += 1;
+            }
+        }
+        self.set_status(0);
+        Ok(true)
+    }
+
+    fn parse_sourced_array_items(&mut self, inner: &str) -> Vec<(String, bool)> {
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut in_token = false;
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut token_unquoted_bracket_eq = false;
+        let mut saw_unquoted_bracket_at_start = false;
+        let chars: Vec<char> = inner.chars().collect();
+        let mut i = 0usize;
+
+        while i < chars.len() {
+            let c = chars[i];
+            if !in_single && !in_double && c == '#' && !in_token {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if c == '\'' && !in_double {
+                in_single = !in_single;
+                in_token = true;
+                i += 1;
+                continue;
+            }
+            if c == '"' && !in_single {
+                in_double = !in_double;
+                in_token = true;
+                i += 1;
+                continue;
+            }
+            if c == '\\' && !in_single && i + 1 < chars.len() {
+                let next_c = chars[i + 1];
+                if in_double && next_c == '\n' {
+                    i += 2;
+                    continue;
+                }
+                if in_double && !matches!(next_c, '"' | '\\' | '$' | '`') {
+                    cur.push('\\');
+                }
+                cur.push(next_c);
+                in_token = true;
+                i += 2;
+                continue;
+            }
+            if c == '$' && !in_single {
+                if let Some((expanded, next_i)) =
+                    self.try_expand_sourced_dollar(&chars, i, in_double)
+                {
+                    cur.push_str(&expanded);
+                    in_token = true;
+                    i = next_i;
                     continue;
                 }
             }
-
-            if let Some(rc) = self.exec_sourced_simple(trimmed)? {
-                return Ok(Some(rc));
+            if c.is_whitespace() && !in_single && !in_double {
+                if in_token {
+                    out.push((std::mem::take(&mut cur), token_unquoted_bracket_eq));
+                    in_token = false;
+                    token_unquoted_bracket_eq = false;
+                    saw_unquoted_bracket_at_start = false;
+                }
+                i += 1;
+                continue;
             }
-            idx += 1;
+            if !in_single && !in_double {
+                if !in_token && c == '[' {
+                    saw_unquoted_bracket_at_start = true;
+                } else if saw_unquoted_bracket_at_start && c == '=' && cur.contains(']') {
+                    token_unquoted_bracket_eq = true;
+                }
+            }
+            cur.push(c);
+            in_token = true;
+            i += 1;
         }
-        Ok(None)
+        if in_token {
+            out.push((cur, token_unquoted_bracket_eq));
+        }
+        out
+    }
+
+    fn try_expand_sourced_dollar(
+        &mut self,
+        chars: &[char],
+        i: usize,
+        _in_double: bool,
+    ) -> Option<(String, usize)> {
+        if i + 2 < chars.len() && chars[i + 1] == '(' && chars[i + 2] == '(' {
+            if let Some(end) = find_double_paren_end(chars, i + 3) {
+                let expr: String = chars[i + 3..end].iter().collect();
+                let val = self.eval_arith(&expr);
+                return Some((val.to_string(), end + 2));
+            }
+        }
+        if i + 1 < chars.len() && chars[i + 1] == '{' {
+            if let Some(end) = chars[i + 2..].iter().position(|&ch| ch == '}') {
+                let inner: String = chars[i + 2..i + 2 + end].iter().collect();
+                let val = self.eval_sourced_brace_var(&inner);
+                return Some((val, i + 2 + end + 1));
+            }
+        }
+        let mut j = i + 1;
+        if j < chars.len() && (chars[j] == '?' || chars[j] == '#') {
+            let val = if chars[j] == '?' {
+                self.last_status.to_string()
+            } else {
+                self.positional_args.len().to_string()
+            };
+            return Some((val, j + 1));
+        }
+        if j < chars.len() && chars[j].is_ascii_digit() {
+            let idx = (chars[j] as usize) - ('0' as usize);
+            let val = if idx >= 1 {
+                self.positional_args
+                    .get(idx - 1)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            return Some((val, j + 1));
+        }
+        while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+            j += 1;
+        }
+        if j > i + 1 {
+            let name: String = chars[i + 1..j].iter().collect();
+            let val = self
+                .get_var(&name)
+                .map(str::to_owned)
+                .or_else(|| std::env::var(&name).ok())
+                .unwrap_or_default();
+            return Some((val, j));
+        }
+        None
     }
 
     fn exec_sourced_if(&mut self, block: &[String]) -> RuntimeResult<Option<i32>> {
@@ -329,10 +556,14 @@ impl ShellState {
             return Ok(None);
         }
 
-        // Handle simple `VAR=val` assignment (without command prefix).
+        // Handle simple `VAR=val` or `VAR+=val` assignment (without command prefix).
         if redirs.is_empty() && toks.len() == 1 && is_assignment_token(&toks[0]) {
-            if let Some((k, v)) = toks[0].split_once('=') {
-                self.set_var(k, v);
+            if let Some((raw_k, v)) = toks[0].split_once('=') {
+                if let Some(k) = raw_k.strip_suffix('+') {
+                    self.append_var(k, v);
+                } else {
+                    self.set_var(raw_k, v);
+                }
                 self.set_status(0);
                 return Ok(None);
             }
@@ -469,34 +700,48 @@ impl ShellState {
             Word,
             RedirOp,
         }
-        let mut raw_tokens: Vec<(String, RawKind)> = Vec::new();
+        let mut raw_tokens: Vec<(String, RawKind, bool)> = Vec::new();
         let mut cur = String::new();
         let mut in_token = false;
+        let mut token_quoted = false;
         let mut in_single = false;
         let mut in_double = false;
         let chars: Vec<char> = input.chars().collect();
         let mut i = 0usize;
         while i < chars.len() {
             let c = chars[i];
+            if !in_single && !in_double && c == '#' && !in_token {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+                continue;
+            }
             if c == '\'' && !in_double {
                 in_single = !in_single;
                 in_token = true;
+                token_quoted = true;
                 i += 1;
                 continue;
             }
             if c == '"' && !in_single {
                 in_double = !in_double;
                 in_token = true;
+                token_quoted = true;
                 i += 1;
                 continue;
             }
             if c == '\\' && !in_single && i + 1 < chars.len() {
                 let next_c = chars[i + 1];
-                if in_double && !matches!(next_c, '"' | '\\' | '$' | '`' | '\n') {
+                if next_c == '\n' {
+                    i += 2;
+                    continue;
+                }
+                if in_double && !matches!(next_c, '"' | '\\' | '$' | '`') {
                     cur.push('\\');
                 }
                 cur.push(next_c);
                 in_token = true;
+                token_quoted = true;
                 i += 2;
                 continue;
             }
@@ -522,7 +767,7 @@ impl ShellState {
                     }
                 }
                 let mut j = i + 1;
-                if j < chars.len() && (chars[j] == '@' || chars[j] == '#' || chars[j] == '?') {
+                if j < chars.len() && matches!(chars[j], '@' | '#' | '?' | '!' | '$') {
                     let sym = chars[j];
                     j += 1;
                     match sym {
@@ -531,7 +776,12 @@ impl ShellState {
                                 let first = &self.positional_args[0];
                                 cur.push_str(first);
                                 for extra in &self.positional_args[1..] {
-                                    raw_tokens.push((std::mem::take(&mut cur), RawKind::Word));
+                                    raw_tokens.push((
+                                        std::mem::take(&mut cur),
+                                        RawKind::Word,
+                                        token_quoted,
+                                    ));
+                                    token_quoted = false;
                                     cur.push_str(extra);
                                 }
                                 in_token = true;
@@ -546,6 +796,16 @@ impl ShellState {
                         }
                         '?' => {
                             cur.push_str(&self.last_status.to_string());
+                            in_token = true;
+                        }
+                        '!' => {
+                            if let Some(pid) = self.last_bg_pid {
+                                cur.push_str(&pid.to_string());
+                            }
+                            in_token = true;
+                        }
+                        '$' => {
+                            cur.push_str(&std::process::id().to_string());
                             in_token = true;
                         }
                         _ => {}
@@ -580,62 +840,58 @@ impl ShellState {
                 }
             }
             if !in_single && !in_double {
-                if !in_token {
-                    if i + 3 < chars.len()
-                        && matches!(chars[i], '1' | '2')
-                        && chars[i + 1] == '>'
-                        && chars[i + 2] == '&'
-                        && matches!(chars[i + 3], '1' | '2')
-                    {
-                        let op: String = chars[i..i + 4].iter().collect();
-                        raw_tokens.push((op, RawKind::RedirOp));
-                        i += 4;
-                        continue;
+                if i + 1 < chars.len() && chars[i] == '&' && chars[i + 1] == '>' {
+                    if in_token {
+                        raw_tokens.push((std::mem::take(&mut cur), RawKind::Word, token_quoted));
+                        in_token = false;
+                        token_quoted = false;
                     }
-                    if i + 2 < chars.len()
-                        && chars[i] == '&'
-                        && chars[i + 1] == '>'
-                        && chars[i + 2] == '>'
-                    {
-                        raw_tokens.push(("&>>".to_owned(), RawKind::RedirOp));
+                    if i + 2 < chars.len() && chars[i + 2] == '>' {
+                        raw_tokens.push(("&>>".to_owned(), RawKind::RedirOp, false));
                         i += 3;
-                        continue;
-                    }
-                    if i + 1 < chars.len() && chars[i] == '&' && chars[i + 1] == '>' {
-                        raw_tokens.push(("&>".to_owned(), RawKind::RedirOp));
+                    } else {
+                        raw_tokens.push(("&>".to_owned(), RawKind::RedirOp, false));
                         i += 2;
-                        continue;
                     }
-                    if i + 2 < chars.len()
-                        && matches!(chars[i], '1' | '2')
-                        && chars[i + 1] == '>'
-                        && chars[i + 2] == '>'
-                    {
-                        let op: String = chars[i..i + 3].iter().collect();
-                        raw_tokens.push((op, RawKind::RedirOp));
-                        i += 3;
-                        continue;
-                    }
-                    if i + 1 < chars.len()
-                        && ((matches!(chars[i], '1' | '2') && chars[i + 1] == '>')
-                            || (chars[i] == '0' && chars[i + 1] == '<'))
-                    {
-                        let op: String = chars[i..i + 2].iter().collect();
-                        raw_tokens.push((op, RawKind::RedirOp));
-                        i += 2;
-                        continue;
-                    }
+                    continue;
                 }
                 if c == '>' || c == '<' {
-                    if in_token {
-                        raw_tokens.push((std::mem::take(&mut cur), RawKind::Word));
-                        in_token = false;
-                    }
-                    if c == '>' && i + 1 < chars.len() && chars[i + 1] == '>' {
-                        raw_tokens.push((">>".to_owned(), RawKind::RedirOp));
+                    let fd_prefix =
+                        if in_token && !token_quoted && cur.chars().all(|ch| ch.is_ascii_digit()) {
+                            in_token = false;
+                            std::mem::take(&mut cur)
+                        } else {
+                            if in_token {
+                                raw_tokens.push((
+                                    std::mem::take(&mut cur),
+                                    RawKind::Word,
+                                    token_quoted,
+                                ));
+                                in_token = false;
+                                token_quoted = false;
+                            }
+                            String::new()
+                        };
+                    if c == '<' && i + 1 < chars.len() && chars[i + 1] == '>' {
+                        raw_tokens.push((format!("{fd_prefix}<>"), RawKind::RedirOp, false));
                         i += 2;
+                    } else if c == '>' && i + 1 < chars.len() && chars[i + 1] == '>' {
+                        raw_tokens.push((format!("{fd_prefix}>>"), RawKind::RedirOp, false));
+                        i += 2;
+                    } else if i + 1 < chars.len() && chars[i + 1] == '&' {
+                        let mut end = i + 2;
+                        if end < chars.len() && chars[end] == '-' {
+                            end += 1;
+                        } else {
+                            while end < chars.len() && chars[end].is_ascii_digit() {
+                                end += 1;
+                            }
+                        }
+                        let tail: String = chars[i..end].iter().collect();
+                        raw_tokens.push((format!("{fd_prefix}{tail}"), RawKind::RedirOp, false));
+                        i = end;
                     } else {
-                        raw_tokens.push((c.to_string(), RawKind::RedirOp));
+                        raw_tokens.push((format!("{fd_prefix}{c}"), RawKind::RedirOp, false));
                         i += 1;
                     }
                     continue;
@@ -643,8 +899,9 @@ impl ShellState {
             }
             if c.is_whitespace() && !in_single && !in_double {
                 if in_token {
-                    raw_tokens.push((std::mem::take(&mut cur), RawKind::Word));
+                    raw_tokens.push((std::mem::take(&mut cur), RawKind::Word, token_quoted));
                     in_token = false;
+                    token_quoted = false;
                 }
                 i += 1;
                 continue;
@@ -654,103 +911,120 @@ impl ShellState {
             i += 1;
         }
         if in_token {
-            raw_tokens.push((cur, RawKind::Word));
+            raw_tokens.push((cur, RawKind::Word, token_quoted));
         }
 
         let mut words = Vec::new();
         let mut redirs = Vec::new();
         let mut idx = 0usize;
         while idx < raw_tokens.len() {
-            let (tok, kind) = &raw_tokens[idx];
+            let (tok, kind, quoted) = &raw_tokens[idx];
             if *kind == RawKind::RedirOp {
-                match tok.as_str() {
-                    "2>&1" => {
+                if tok == "&>" {
+                    if let Some((target, _, _)) = raw_tokens.get(idx + 1) {
+                        redirs.push(OwnedSourcedRedirect {
+                            fd: 1,
+                            kind: OwnedSourcedRedirectKind::Truncate(target.clone()),
+                        });
                         redirs.push(OwnedSourcedRedirect {
                             fd: 2,
                             kind: OwnedSourcedRedirectKind::DupOut(1),
                         });
+                        idx += 2;
+                        continue;
                     }
-                    "1>&2" => {
+                } else if tok == "&>>" {
+                    if let Some((target, _, _)) = raw_tokens.get(idx + 1) {
                         redirs.push(OwnedSourcedRedirect {
                             fd: 1,
-                            kind: OwnedSourcedRedirectKind::DupOut(2),
+                            kind: OwnedSourcedRedirectKind::Append(target.clone()),
+                        });
+                        redirs.push(OwnedSourcedRedirect {
+                            fd: 2,
+                            kind: OwnedSourcedRedirectKind::DupOut(1),
+                        });
+                        idx += 2;
+                        continue;
+                    }
+                }
+                let digits_len = tok.bytes().take_while(|b| b.is_ascii_digit()).count();
+                let explicit_fd = if digits_len > 0 {
+                    tok[..digits_len].parse::<u32>().ok()
+                } else {
+                    None
+                };
+                let op = &tok[digits_len..];
+                match op {
+                    "<&-" => {
+                        redirs.push(OwnedSourcedRedirect {
+                            fd: explicit_fd.unwrap_or(0),
+                            kind: OwnedSourcedRedirectKind::CloseFd,
                         });
                     }
-                    ">" | "1>" => {
-                        if let Some((target, _)) = raw_tokens.get(idx + 1) {
+                    ">&-" => {
+                        redirs.push(OwnedSourcedRedirect {
+                            fd: explicit_fd.unwrap_or(1),
+                            kind: OwnedSourcedRedirectKind::CloseFd,
+                        });
+                    }
+                    "<>" => {
+                        if let Some((target, _, _)) = raw_tokens.get(idx + 1) {
                             redirs.push(OwnedSourcedRedirect {
-                                fd: 1,
+                                fd: explicit_fd.unwrap_or(0),
+                                kind: OwnedSourcedRedirectKind::ReadWrite(target.clone()),
+                            });
+                            idx += 1;
+                        }
+                    }
+                    ">" => {
+                        if let Some((target, _, _)) = raw_tokens.get(idx + 1) {
+                            redirs.push(OwnedSourcedRedirect {
+                                fd: explicit_fd.unwrap_or(1),
                                 kind: OwnedSourcedRedirectKind::Truncate(target.clone()),
                             });
                             idx += 1;
                         }
                     }
-                    ">>" | "1>>" => {
-                        if let Some((target, _)) = raw_tokens.get(idx + 1) {
+                    ">>" => {
+                        if let Some((target, _, _)) = raw_tokens.get(idx + 1) {
                             redirs.push(OwnedSourcedRedirect {
-                                fd: 1,
+                                fd: explicit_fd.unwrap_or(1),
                                 kind: OwnedSourcedRedirectKind::Append(target.clone()),
                             });
                             idx += 1;
                         }
                     }
-                    "2>" => {
-                        if let Some((target, _)) = raw_tokens.get(idx + 1) {
+                    "<" => {
+                        if let Some((target, _, _)) = raw_tokens.get(idx + 1) {
                             redirs.push(OwnedSourcedRedirect {
-                                fd: 2,
-                                kind: OwnedSourcedRedirectKind::Truncate(target.clone()),
-                            });
-                            idx += 1;
-                        }
-                    }
-                    "2>>" => {
-                        if let Some((target, _)) = raw_tokens.get(idx + 1) {
-                            redirs.push(OwnedSourcedRedirect {
-                                fd: 2,
-                                kind: OwnedSourcedRedirectKind::Append(target.clone()),
-                            });
-                            idx += 1;
-                        }
-                    }
-                    "&>" => {
-                        if let Some((target, _)) = raw_tokens.get(idx + 1) {
-                            redirs.push(OwnedSourcedRedirect {
-                                fd: 1,
-                                kind: OwnedSourcedRedirectKind::Truncate(target.clone()),
-                            });
-                            redirs.push(OwnedSourcedRedirect {
-                                fd: 2,
-                                kind: OwnedSourcedRedirectKind::DupOut(1),
-                            });
-                            idx += 1;
-                        }
-                    }
-                    "&>>" => {
-                        if let Some((target, _)) = raw_tokens.get(idx + 1) {
-                            redirs.push(OwnedSourcedRedirect {
-                                fd: 1,
-                                kind: OwnedSourcedRedirectKind::Append(target.clone()),
-                            });
-                            redirs.push(OwnedSourcedRedirect {
-                                fd: 2,
-                                kind: OwnedSourcedRedirectKind::DupOut(1),
-                            });
-                            idx += 1;
-                        }
-                    }
-                    "<" | "0<" => {
-                        if let Some((target, _)) = raw_tokens.get(idx + 1) {
-                            redirs.push(OwnedSourcedRedirect {
-                                fd: 0,
+                                fd: explicit_fd.unwrap_or(0),
                                 kind: OwnedSourcedRedirectKind::Input(target.clone()),
                             });
                             idx += 1;
                         }
                     }
+                    _ if op.starts_with(">&") => {
+                        if let Ok(target_fd) = op[2..].parse::<u32>() {
+                            redirs.push(OwnedSourcedRedirect {
+                                fd: explicit_fd.unwrap_or(1),
+                                kind: OwnedSourcedRedirectKind::DupOut(target_fd),
+                            });
+                        }
+                    }
+                    _ if op.starts_with("<&") => {
+                        if let Ok(target_fd) = op[2..].parse::<u32>() {
+                            redirs.push(OwnedSourcedRedirect {
+                                fd: explicit_fd.unwrap_or(0),
+                                kind: OwnedSourcedRedirectKind::DupIn(target_fd),
+                            });
+                        }
+                    }
                     _ => {}
                 }
-            } else {
+            } else if *quoted {
                 words.push(tok.clone());
+            } else {
+                words.extend(expand_sourced_brace_word(tok));
             }
             idx += 1;
         }
@@ -791,7 +1065,10 @@ enum OwnedSourcedRedirectKind {
     Truncate(String),
     Append(String),
     Input(String),
+    ReadWrite(String),
+    DupIn(u32),
     DupOut(u32),
+    CloseFd,
 }
 
 struct OwnedSourcedRedirect {
@@ -808,16 +1085,196 @@ fn build_sourced_redirect_specs(redirs: &[OwnedSourcedRedirect]) -> Vec<Redirect
                 OwnedSourcedRedirectKind::Truncate(p) => RedirectMode::OutputTruncate(p.as_str()),
                 OwnedSourcedRedirectKind::Append(p) => RedirectMode::OutputAppend(p.as_str()),
                 OwnedSourcedRedirectKind::Input(p) => RedirectMode::Input(p.as_str()),
+                OwnedSourcedRedirectKind::ReadWrite(p) => RedirectMode::ReadWrite(p.as_str()),
+                OwnedSourcedRedirectKind::DupIn(t) => RedirectMode::DupInput { target_fd: *t },
                 OwnedSourcedRedirectKind::DupOut(t) => RedirectMode::DupOutput { target_fd: *t },
+                OwnedSourcedRedirectKind::CloseFd => RedirectMode::CloseFd,
             },
         })
         .collect()
 }
 
+fn expand_sourced_brace_word(word: &str) -> Vec<String> {
+    let Some(open) = word.find('{') else {
+        return vec![word.to_owned()];
+    };
+    let mut depth = 0usize;
+    let mut close = None;
+    for (idx, ch) in word[open..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    close = Some(open + idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(close_idx) = close else {
+        return vec![word.to_owned()];
+    };
+    let prefix = &word[..open];
+    let inner = &word[open + 1..close_idx];
+    let suffix = &word[close_idx + 1..];
+
+    let expanded_inner = if let Some(items) = expand_sourced_brace_inner(inner) {
+        items
+    } else {
+        return vec![word.to_owned()];
+    };
+    let mut out = Vec::new();
+    for item in expanded_inner {
+        let combined = format!("{prefix}{item}{suffix}");
+        out.extend(expand_sourced_brace_word(&combined));
+    }
+    out
+}
+
+fn expand_sourced_brace_inner(inner: &str) -> Option<Vec<String>> {
+    if let Some((a, rest)) = inner.split_once("..") {
+        let (b, step_opt) = if let Some((end_s, step_s)) = rest.split_once("..") {
+            (end_s, Some(step_s))
+        } else {
+            (rest, None)
+        };
+        if let (Ok(start), Ok(end)) = (a.parse::<i64>(), b.parse::<i64>()) {
+            let step = match step_opt {
+                Some(s) => s.parse::<i64>().ok()?.abs().max(1),
+                None => 1,
+            };
+            let width =
+                if (a.starts_with('0') && a.len() > 1) || (b.starts_with('0') && b.len() > 1) {
+                    a.trim_start_matches('-')
+                        .len()
+                        .max(b.trim_start_matches('-').len())
+                } else {
+                    0
+                };
+            let mut out = Vec::new();
+            let mut cur = start;
+            if start <= end {
+                while cur <= end && out.len() < 10_000 {
+                    out.push(if width > 0 {
+                        format!("{cur:0width$}")
+                    } else {
+                        cur.to_string()
+                    });
+                    cur = cur.saturating_add(step);
+                }
+            } else {
+                while cur >= end && out.len() < 10_000 {
+                    out.push(if width > 0 {
+                        format!("{cur:0width$}")
+                    } else {
+                        cur.to_string()
+                    });
+                    cur = cur.saturating_sub(step);
+                }
+            }
+            return Some(out);
+        }
+        return None;
+    }
+
+    // Comma list at top brace level: `{a,b,c}`
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut last = 0usize;
+    let mut found_comma = false;
+    for (idx, ch) in inner.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(inner[last..idx].to_owned());
+                last = idx + 1;
+                found_comma = true;
+            }
+            _ => {}
+        }
+    }
+    if found_comma {
+        parts.push(inner[last..].to_owned());
+        return Some(parts);
+    }
+    None
+}
+
+fn collect_logical_statement(lines: &[String], start: usize) -> (String, usize) {
+    let mut acc = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut paren_depth = 0usize;
+    let mut idx = start;
+
+    while idx < lines.len() {
+        let line = &lines[idx];
+        if !in_single && !in_double && paren_depth > 0 && line.trim_start().starts_with('#') {
+            idx += 1;
+            continue;
+        }
+        let mut end_byte = line.len();
+        let chars: Vec<(usize, char)> = line.char_indices().collect();
+        let mut i = 0usize;
+        let mut line_cont = false;
+        while i < chars.len() {
+            let (bidx, c) = chars[i];
+            if in_single {
+                if c == '\'' {
+                    in_single = false;
+                }
+                i += 1;
+                continue;
+            }
+            if c == '\\' {
+                if i + 1 < chars.len() {
+                    i += 2;
+                } else {
+                    line_cont = true;
+                    i += 1;
+                }
+                continue;
+            }
+            if in_double {
+                if c == '"' {
+                    in_double = false;
+                }
+                i += 1;
+                continue;
+            }
+            if c == '#' && (i == 0 || chars[i - 1].1.is_whitespace() || chars[i - 1].1 == '(') {
+                end_byte = bidx;
+                break;
+            }
+            match c {
+                '\'' => in_single = true,
+                '"' => in_double = true,
+                '(' => paren_depth += 1,
+                ')' => paren_depth = paren_depth.saturating_sub(1),
+                _ => {}
+            }
+            i += 1;
+        }
+        if !acc.is_empty() {
+            acc.push('\n');
+        }
+        acc.push_str(&line[..end_byte]);
+        idx += 1;
+        if !in_single && !in_double && paren_depth == 0 && !line_cont {
+            break;
+        }
+    }
+    (acc, idx)
+}
+
 fn is_assignment_token(tok: &str) -> bool {
-    let Some((name, _)) = tok.split_once('=') else {
+    let Some((raw_name, _)) = tok.split_once('=') else {
         return false;
     };
+    let name = raw_name.strip_suffix('+').unwrap_or(raw_name);
     !name.is_empty()
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         && !name.chars().next().is_some_and(|c| c.is_ascii_digit())

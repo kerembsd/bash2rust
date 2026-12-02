@@ -33,12 +33,18 @@ struct VarBinding {
 struct Scope {
     vars: HashMap<String, VarBinding>,
     used_idents: HashSet<String>,
+    mut_ref_vars: HashSet<String>,
+    readonly_ref_vars: HashSet<String>,
     in_function: bool,
     in_source: bool,
     unguarded: bool,
     return_is_bool: bool,
+    has_namerefs: bool,
+    int_vars_in_program: HashSet<String>,
+    local_vars: HashSet<String>,
     source_name: String,
     functions: HashMap<String, syn::Ident>,
+    redefined_functions: HashSet<String>,
 }
 
 impl Scope {
@@ -50,12 +56,18 @@ impl Scope {
         Self {
             vars: HashMap::new(),
             used_idents: HashSet::new(),
+            mut_ref_vars: HashSet::new(),
+            readonly_ref_vars: HashSet::new(),
             in_function,
             in_source: false,
             unguarded: false,
             return_is_bool: false,
+            has_namerefs: true,
+            int_vars_in_program: HashSet::new(),
+            local_vars: HashSet::new(),
             source_name: source_name.to_owned(),
             functions: HashMap::new(),
+            redefined_functions: HashSet::new(),
         }
     }
 
@@ -63,12 +75,18 @@ impl Scope {
         Self {
             vars: HashMap::new(),
             used_idents: HashSet::new(),
+            mut_ref_vars: HashSet::new(),
+            readonly_ref_vars: HashSet::new(),
             in_function,
             in_source: false,
             unguarded: false,
             return_is_bool: false,
+            has_namerefs: ctx.has_namerefs,
+            int_vars_in_program: ctx.int_vars_in_program.clone(),
+            local_vars: HashSet::new(),
             source_name: ctx.source_name.clone(),
             functions: ctx.functions.clone(),
+            redefined_functions: ctx.redefined_functions.clone(),
         }
     }
 
@@ -114,6 +132,8 @@ struct CodegenCtx {
     fn_def_idents: HashMap<(String, Option<bash2rust_ir::SourceSpan>), syn::Ident>,
     all_functions: Vec<(syn::Ident, FunctionDef)>,
     source_name: String,
+    has_namerefs: bool,
+    int_vars_in_program: HashSet<String>,
     allow_outline: bool,
     outline_counter: std::cell::Cell<usize>,
     outlined_fns: std::cell::RefCell<Vec<TokenStream>>,
@@ -127,6 +147,8 @@ impl CodegenCtx {
             fn_def_idents: HashMap::new(),
             all_functions: Vec::new(),
             source_name: String::from("<inline>"),
+            has_namerefs: true,
+            int_vars_in_program: HashSet::new(),
             allow_outline: false,
             outline_counter: std::cell::Cell::new(0),
             outlined_fns: std::cell::RefCell::new(Vec::new()),
@@ -136,10 +158,12 @@ impl CodegenCtx {
     fn subshell_from_scope(scope: &Scope) -> Self {
         Self {
             functions: scope.functions.clone(),
-            redefined_functions: HashSet::new(),
+            redefined_functions: scope.redefined_functions.clone(),
             fn_def_idents: HashMap::new(),
             all_functions: Vec::new(),
             source_name: scope.source_name.clone(),
+            has_namerefs: scope.has_namerefs,
+            int_vars_in_program: scope.int_vars_in_program.clone(),
             allow_outline: false,
             outline_counter: std::cell::Cell::new(0),
             outlined_fns: std::cell::RefCell::new(Vec::new()),
@@ -160,16 +184,679 @@ impl CodegenCtx {
             &mut all_functions,
             &mut used,
         );
+        let has_namerefs = stmts_use_namerefs(&program.statements);
+        let mut int_vars_in_program = HashSet::new();
+        collect_int_vars_in_stmts(&program.statements, &mut int_vars_in_program);
         Self {
             functions,
             redefined_functions,
             fn_def_idents,
             all_functions,
             source_name: program.source.clone(),
+            has_namerefs,
+            int_vars_in_program,
             allow_outline: true,
             outline_counter: std::cell::Cell::new(0),
             outlined_fns: std::cell::RefCell::new(Vec::new()),
         }
+    }
+}
+
+fn collect_int_vars_in_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Command(c) => {
+                let cmd_name = c.name.as_ref().map(|w| w.raw.as_str()).unwrap_or("");
+                if matches!(cmd_name, "declare" | "local" | "typeset")
+                    && c.args.iter().any(|a| {
+                        a.raw.starts_with('-') && !a.raw.contains('=') && a.raw.contains('i')
+                    })
+                {
+                    for arg in &c.args {
+                        if arg.raw.starts_with('-') || arg.raw.starts_with('+') {
+                            continue;
+                        }
+                        let lhs = arg.raw.split('=').next().unwrap_or("");
+                        let name = lhs.strip_suffix('+').unwrap_or(lhs);
+                        if !name.is_empty()
+                            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        {
+                            out.insert(name.to_owned());
+                        }
+                    }
+                }
+            }
+            Stmt::If(i) => {
+                collect_int_vars_in_stmts(&i.condition.statements, out);
+                collect_int_vars_in_stmts(&i.then_branch.statements, out);
+                for b in &i.elif_branches {
+                    collect_int_vars_in_stmts(&b.condition.statements, out);
+                    collect_int_vars_in_stmts(&b.body.statements, out);
+                }
+                if let Some(e) = &i.else_branch {
+                    collect_int_vars_in_stmts(&e.statements, out);
+                }
+            }
+            Stmt::Case(c) => {
+                for item in &c.items {
+                    collect_int_vars_in_stmts(&item.body.statements, out);
+                }
+            }
+            Stmt::For(f) => collect_int_vars_in_stmts(&f.body.statements, out),
+            Stmt::ArithFor(f) => collect_int_vars_in_stmts(&f.body.statements, out),
+            Stmt::Loop(l) => {
+                collect_int_vars_in_stmts(&l.condition.statements, out);
+                collect_int_vars_in_stmts(&l.body.statements, out);
+            }
+            Stmt::Block(b) => collect_int_vars_in_stmts(&b.statements, out),
+            Stmt::AndOr(ao) => {
+                collect_int_vars_in_stmts(std::slice::from_ref(ao.first.as_ref()), out);
+                for r in &ao.rest {
+                    collect_int_vars_in_stmts(std::slice::from_ref(&r.rhs), out);
+                }
+            }
+            Stmt::Pipeline(p) => collect_int_vars_in_stmts(&p.commands, out),
+            Stmt::Source { body: Some(b), .. } => collect_int_vars_in_stmts(&b.statements, out),
+            _ => {}
+        }
+    }
+}
+
+fn var_assign_lhs(scope: &Scope, bash_name: &str, ident: &syn::Ident) -> TokenStream {
+    if scope.mut_ref_vars.contains(bash_name) {
+        quote! { *#ident }
+    } else {
+        quote! { #ident }
+    }
+}
+
+fn emit_local_var_pre_sync(scope: &Scope, bash_name: &str, expr: TokenStream) -> TokenStream {
+    if scope.in_function && scope.local_vars.contains(bash_name) {
+        if scope.int_vars_in_program.contains(bash_name) {
+            quote! { let _ = __shell.set_local_var_eval(#bash_name, (#expr).to_string()); }
+        } else {
+            quote! { __shell.set_local_var(#bash_name, #expr); }
+        }
+    } else {
+        quote! { __shell.set_var(#bash_name, #expr); }
+    }
+}
+
+fn emit_local_array_pre_sync(scope: &Scope, bash_name: &str, expr: TokenStream) -> TokenStream {
+    if scope.in_function && scope.local_vars.contains(bash_name) {
+        quote! { __shell.set_local_array(#bash_name, #expr); }
+    } else {
+        quote! { __shell.set_array(#bash_name, #expr); }
+    }
+}
+
+fn emit_local_vars_sync(scope: &Scope) -> (Vec<TokenStream>, Vec<TokenStream>) {
+    let mut entries: Vec<(&String, &VarBinding)> = scope.vars.iter().collect();
+    entries.sort_by_key(|(name, _)| *name);
+    let mut pre_sync = Vec::new();
+    let mut post_sync = Vec::new();
+    for (bash_name, binding) in entries {
+        if binding.readonly {
+            continue;
+        }
+        let ident = &binding.ident;
+        let lhs_assign = var_assign_lhs(scope, bash_name, ident);
+        match binding.ty {
+            VarType::OwnedString => {
+                if scope.in_function {
+                    pre_sync.push(emit_local_var_pre_sync(
+                        scope,
+                        bash_name,
+                        quote! { #ident.clone() },
+                    ));
+                }
+                post_sync.push(quote! {
+                    if let Some(__v) = __shell.get_var(#bash_name) {
+                        #lhs_assign = __v.to_owned();
+                    }
+                });
+            }
+            VarType::OwnedArray => {
+                if scope.in_function {
+                    pre_sync.push(emit_local_array_pre_sync(
+                        scope,
+                        bash_name,
+                        quote! { #ident.clone() },
+                    ));
+                }
+                post_sync.push(quote! {
+                    #lhs_assign = __shell.get_array(#bash_name).to_vec();
+                });
+            }
+            VarType::StrSlice => {
+                pre_sync.push(emit_local_var_pre_sync(scope, bash_name, quote! { #ident }));
+            }
+        }
+    }
+    (pre_sync, post_sync)
+}
+
+fn emit_read_vars_sync(scope: &Scope, cmd_name: &str, args: &[Word]) -> TokenStream {
+    if cmd_name != "read" || scope.vars.is_empty() {
+        return quote! {};
+    }
+    let mut syncs = Vec::new();
+    let mut i = 0usize;
+    let mut end_of_opts = false;
+    while i < args.len() {
+        let raw = args[i].raw.as_str();
+        let unquoted = unquote_bash_word(raw);
+        if !end_of_opts && unquoted == "--" {
+            end_of_opts = true;
+            i += 1;
+            continue;
+        }
+        if !end_of_opts && unquoted.starts_with('-') && unquoted.len() > 1 {
+            if matches!(unquoted.as_str(), "-p" | "-d" | "-n" | "-N" | "-t" | "-u") {
+                i += 2;
+                continue;
+            }
+            if unquoted == "-a" {
+                if let Some(arr_arg) = args.get(i + 1) {
+                    let arr_name = unquote_bash_word(&arr_arg.raw);
+                    if let Some(binding) = scope.get(&arr_name) {
+                        if !binding.readonly && binding.ty == VarType::OwnedArray {
+                            let lhs_assign = var_assign_lhs(scope, &arr_name, &binding.ident);
+                            syncs.push(quote! {
+                                #lhs_assign = __shell.get_array(#arr_name).to_vec();
+                            });
+                        }
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        let base_name = unquoted.split('[').next().unwrap_or(&unquoted);
+        if let Some(binding) = scope.get(base_name) {
+            if !binding.readonly {
+                let lhs_assign = var_assign_lhs(scope, base_name, &binding.ident);
+                match binding.ty {
+                    VarType::OwnedString => syncs.push(quote! {
+                        if let Some(__rv) = __shell.get_var(#base_name) {
+                            #lhs_assign = __rv.to_owned();
+                        }
+                    }),
+                    VarType::OwnedArray => syncs.push(quote! {
+                        #lhs_assign = __shell.get_array(#base_name).to_vec();
+                    }),
+                    VarType::StrSlice => {}
+                }
+            }
+        }
+        i += 1;
+    }
+    quote! { #(#syncs)* }
+}
+
+fn visit_param_op_words(op: &ParamExpansionOp, visit: &mut impl FnMut(&Word)) {
+    match op {
+        ParamExpansionOp::UseDefault { default, .. }
+        | ParamExpansionOp::AssignDefault { default, .. } => visit(default),
+        ParamExpansionOp::UseAlt { alt, .. } => visit(alt),
+        ParamExpansionOp::ArrayElement { index } => visit(index),
+        ParamExpansionOp::ArrayElemTrim { index, pattern, .. } => {
+            visit(index);
+            visit(pattern);
+        }
+        ParamExpansionOp::ArrayElemReplace {
+            index,
+            pattern,
+            replacement,
+            ..
+        } => {
+            visit(index);
+            visit(pattern);
+            visit(replacement);
+        }
+        ParamExpansionOp::ArrayElemSubstring {
+            index,
+            offset,
+            length,
+        } => {
+            visit(index);
+            visit(offset);
+            if let Some(len) = length {
+                visit(len);
+            }
+        }
+        ParamExpansionOp::ArrayReplace {
+            pattern,
+            replacement,
+            ..
+        }
+        | ParamExpansionOp::Replace {
+            pattern,
+            replacement,
+            ..
+        } => {
+            visit(pattern);
+            visit(replacement);
+        }
+        ParamExpansionOp::ArraySlice { offset, length }
+        | ParamExpansionOp::Substring { offset, length } => {
+            visit(offset);
+            if let Some(len) = length {
+                visit(len);
+            }
+        }
+        ParamExpansionOp::Trim { pattern, .. } => visit(pattern),
+        ParamExpansionOp::CaseModify { pattern, .. } => {
+            if let Some(pat) = pattern {
+                visit(pat);
+            }
+        }
+        ParamExpansionOp::Length
+        | ParamExpansionOp::ArrayAll
+        | ParamExpansionOp::ArrayAllIfSet
+        | ParamExpansionOp::ArrayKeys
+        | ParamExpansionOp::Indirect => {}
+    }
+}
+
+fn visit_test_expr_words(expr: &TestExpr, visit: &mut impl FnMut(&Word)) {
+    match expr {
+        TestExpr::FileTest { path, .. } => visit(path),
+        TestExpr::Unary { operand, .. } => visit(operand),
+        TestExpr::Binary { lhs, rhs, .. } => {
+            visit(lhs);
+            visit(rhs);
+        }
+        TestExpr::Not(inner) => visit_test_expr_words(inner, visit),
+        TestExpr::And(a, b) | TestExpr::Or(a, b) => {
+            visit_test_expr_words(a, visit);
+            visit_test_expr_words(b, visit);
+        }
+    }
+}
+
+fn word_uses_namerefs(word: &Word) -> bool {
+    word.parts.iter().any(|part| match part {
+        WordPart::CommandSubst(stmt) | WordPart::ProcessSubst { stmt, .. } => {
+            stmt_uses_namerefs(stmt)
+        }
+        WordPart::ParamExpansion { op, .. } => {
+            let mut found = false;
+            visit_param_op_words(op, &mut |w| {
+                if word_uses_namerefs(w) {
+                    found = true;
+                }
+            });
+            found
+        }
+        WordPart::Literal(_) | WordPart::VarRef(_) | WordPart::ArithExpansion(_) => false,
+    })
+}
+
+fn stmts_use_namerefs(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(stmt_uses_namerefs)
+}
+
+fn block_uses_namerefs(block: &Block) -> bool {
+    stmts_use_namerefs(&block.statements) || redirects_use_namerefs(&block.redirects)
+}
+
+fn redirects_use_namerefs(redirects: &[Redirect]) -> bool {
+    redirects.iter().any(|r| {
+        word_uses_namerefs(&r.target) || r.proc_subst.as_deref().is_some_and(stmt_uses_namerefs)
+    })
+}
+
+fn assign_uses_namerefs(a: &Assignment) -> bool {
+    match &a.value {
+        AssignValue::Scalar(w) => word_uses_namerefs(w),
+        AssignValue::Array(items) => items.iter().any(|item| {
+            item.key.as_ref().is_some_and(word_uses_namerefs) || word_uses_namerefs(&item.value)
+        }),
+    }
+}
+
+fn stmt_uses_namerefs(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Assign(a) => assign_uses_namerefs(a),
+        Stmt::Command(c) => {
+            let cmd_name = c.name.as_ref().map(|w| w.raw.as_str()).unwrap_or("");
+            let is_decl = matches!(cmd_name, "declare" | "local" | "typeset")
+                && c.args.iter().any(|a| {
+                    (a.raw.starts_with('-') && !a.raw.contains('=') && a.raw.contains('n'))
+                        || (a.raw.starts_with('$') && !a.raw.contains('='))
+                });
+            let is_eval_decl = cmd_name == "eval"
+                && c.args.iter().any(|a| {
+                    a.raw.contains("declare")
+                        || a.raw.contains("local")
+                        || a.raw.contains("typeset")
+                        || a.raw.contains("-n")
+                });
+            is_decl
+                || is_eval_decl
+                || c.name.as_ref().is_some_and(word_uses_namerefs)
+                || c.args.iter().any(word_uses_namerefs)
+                || c.env_assignments.iter().any(assign_uses_namerefs)
+                || redirects_use_namerefs(&c.redirects)
+        }
+        Stmt::Function(f) => block_uses_namerefs(&f.body),
+        Stmt::If(i) => {
+            block_uses_namerefs(&i.condition)
+                || block_uses_namerefs(&i.then_branch)
+                || i.elif_branches
+                    .iter()
+                    .any(|b| block_uses_namerefs(&b.condition) || block_uses_namerefs(&b.body))
+                || i.else_branch.as_ref().is_some_and(block_uses_namerefs)
+        }
+        Stmt::Case(c) => {
+            word_uses_namerefs(&c.value)
+                || c.items.iter().any(|item| {
+                    item.patterns.iter().any(word_uses_namerefs) || block_uses_namerefs(&item.body)
+                })
+        }
+        Stmt::For(f) => {
+            f.values
+                .as_ref()
+                .is_some_and(|vals| vals.iter().any(word_uses_namerefs))
+                || block_uses_namerefs(&f.body)
+        }
+        Stmt::ArithFor(f) => block_uses_namerefs(&f.body),
+        Stmt::Loop(l) => {
+            block_uses_namerefs(&l.condition)
+                || block_uses_namerefs(&l.body)
+                || redirects_use_namerefs(&l.redirects)
+        }
+        Stmt::Block(b) => block_uses_namerefs(b),
+        Stmt::AndOr(ao) => {
+            stmt_uses_namerefs(&ao.first) || ao.rest.iter().any(|r| stmt_uses_namerefs(&r.rhs))
+        }
+        Stmt::Pipeline(p) => p.commands.iter().any(stmt_uses_namerefs),
+        Stmt::Background(bg) => stmt_uses_namerefs(&bg.inner),
+        Stmt::Test(t) => {
+            let mut found = false;
+            visit_test_expr_words(&t.expr, &mut |w| {
+                if word_uses_namerefs(w) {
+                    found = true;
+                }
+            });
+            found
+        }
+        Stmt::Return { code, .. } => code.as_ref().is_some_and(word_uses_namerefs),
+        Stmt::Source {
+            path, args, body, ..
+        } => {
+            word_uses_namerefs(path)
+                || args.iter().any(word_uses_namerefs)
+                || body.as_ref().is_some_and(block_uses_namerefs)
+        }
+        Stmt::Arith(_) | Stmt::Unsupported { .. } | Stmt::RawRust { .. } => false,
+    }
+}
+
+fn collect_arith_idents(expr: &str, out: &mut HashSet<String>, capture_all: &mut bool) {
+    if expr.contains('$') {
+        *capture_all = true;
+    }
+    let bytes = expr.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            out.insert(expr[start..i].to_owned());
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn collect_referenced_vars_in_word(word: &Word, out: &mut HashSet<String>, capture_all: &mut bool) {
+    for part in &word.parts {
+        match part {
+            WordPart::Literal(_) => {}
+            WordPart::VarRef(name) => {
+                out.insert(name.clone());
+            }
+            WordPart::CommandSubst(stmt) | WordPart::ProcessSubst { stmt, .. } => {
+                collect_referenced_vars_in_stmt(stmt, out, capture_all);
+            }
+            WordPart::ArithExpansion(raw) => {
+                collect_arith_idents(raw, out, capture_all);
+            }
+            WordPart::ParamExpansion { name, op } => {
+                out.insert(name.clone());
+                if let Some(arr_name) = name
+                    .strip_suffix("[@]")
+                    .or_else(|| name.strip_suffix("[*]"))
+                {
+                    out.insert(arr_name.to_owned());
+                }
+                match op {
+                    ParamExpansionOp::ArrayElement { index }
+                    | ParamExpansionOp::ArrayElemTrim { index, .. }
+                    | ParamExpansionOp::ArrayElemReplace { index, .. } => {
+                        collect_arith_idents(&index.raw, out, capture_all);
+                    }
+                    ParamExpansionOp::ArrayElemSubstring {
+                        index,
+                        offset,
+                        length,
+                    } => {
+                        collect_arith_idents(&index.raw, out, capture_all);
+                        collect_arith_idents(&offset.raw, out, capture_all);
+                        if let Some(len) = length {
+                            collect_arith_idents(&len.raw, out, capture_all);
+                        }
+                    }
+                    ParamExpansionOp::ArraySlice { offset, length }
+                    | ParamExpansionOp::Substring { offset, length } => {
+                        collect_arith_idents(&offset.raw, out, capture_all);
+                        if let Some(len) = length {
+                            collect_arith_idents(&len.raw, out, capture_all);
+                        }
+                    }
+                    _ => {}
+                }
+                visit_param_op_words(op, &mut |w| {
+                    collect_referenced_vars_in_word(w, out, capture_all);
+                });
+            }
+        }
+    }
+}
+
+fn collect_referenced_vars_in_assign(
+    a: &Assignment,
+    out: &mut HashSet<String>,
+    capture_all: &mut bool,
+) {
+    match &a.target {
+        AssignTarget::Variable { name } => {
+            out.insert(name.clone());
+        }
+        AssignTarget::ArrayElement { name, index } => {
+            out.insert(name.clone());
+            collect_arith_idents(index, out, capture_all);
+        }
+    }
+    match &a.value {
+        AssignValue::Scalar(w) => collect_referenced_vars_in_word(w, out, capture_all),
+        AssignValue::Array(items) => {
+            for item in items {
+                if let Some(k) = &item.key {
+                    collect_referenced_vars_in_word(k, out, capture_all);
+                }
+                collect_referenced_vars_in_word(&item.value, out, capture_all);
+            }
+        }
+    }
+}
+
+fn collect_referenced_vars_in_redirects(
+    redirects: &[Redirect],
+    out: &mut HashSet<String>,
+    capture_all: &mut bool,
+) {
+    for r in redirects {
+        collect_referenced_vars_in_word(&r.target, out, capture_all);
+        if let Some(ps) = &r.proc_subst {
+            collect_referenced_vars_in_stmt(ps, out, capture_all);
+        }
+    }
+}
+
+fn collect_referenced_vars_in_block(
+    block: &Block,
+    out: &mut HashSet<String>,
+    capture_all: &mut bool,
+) {
+    for s in &block.statements {
+        collect_referenced_vars_in_stmt(s, out, capture_all);
+    }
+    collect_referenced_vars_in_redirects(&block.redirects, out, capture_all);
+}
+
+fn collect_referenced_vars_in_stmts(
+    stmts: &[&Stmt],
+    out: &mut HashSet<String>,
+    capture_all: &mut bool,
+) {
+    for stmt in stmts {
+        collect_referenced_vars_in_stmt(stmt, out, capture_all);
+    }
+}
+
+fn collect_referenced_vars_in_stmt(stmt: &Stmt, out: &mut HashSet<String>, capture_all: &mut bool) {
+    match stmt {
+        Stmt::Assign(a) => collect_referenced_vars_in_assign(a, out, capture_all),
+        Stmt::Command(c) => {
+            let cmd_name = c.name.as_ref().map(|w| w.raw.as_str()).unwrap_or("");
+            if matches!(cmd_name, "eval" | "source" | ".") {
+                *capture_all = true;
+            }
+            if matches!(cmd_name, "unset" | "read") {
+                for arg in &c.args {
+                    let vn = unquote_bash_word(&arg.raw);
+                    if !vn.starts_with('-') {
+                        let base = vn.split('[').next().unwrap_or(&vn);
+                        out.insert(base.to_owned());
+                    }
+                }
+            }
+            if cmd_name == "printf" && c.args.len() >= 2 && c.args[0].raw == "-v" {
+                out.insert(unquote_bash_word(&c.args[1].raw));
+            }
+            if let Some(name) = &c.name {
+                collect_referenced_vars_in_word(name, out, capture_all);
+            }
+            for arg in &c.args {
+                collect_referenced_vars_in_word(arg, out, capture_all);
+            }
+            for assign in &c.env_assignments {
+                collect_referenced_vars_in_assign(assign, out, capture_all);
+            }
+            collect_referenced_vars_in_redirects(&c.redirects, out, capture_all);
+        }
+        Stmt::If(i) => {
+            collect_referenced_vars_in_block(&i.condition, out, capture_all);
+            collect_referenced_vars_in_block(&i.then_branch, out, capture_all);
+            for b in &i.elif_branches {
+                collect_referenced_vars_in_block(&b.condition, out, capture_all);
+                collect_referenced_vars_in_block(&b.body, out, capture_all);
+            }
+            if let Some(e) = &i.else_branch {
+                collect_referenced_vars_in_block(e, out, capture_all);
+            }
+        }
+        Stmt::Case(c) => {
+            collect_referenced_vars_in_word(&c.value, out, capture_all);
+            for item in &c.items {
+                for p in &item.patterns {
+                    collect_referenced_vars_in_word(p, out, capture_all);
+                }
+                collect_referenced_vars_in_block(&item.body, out, capture_all);
+            }
+        }
+        Stmt::For(f) => {
+            out.insert(f.variable.clone());
+            if let Some(vals) = &f.values {
+                for w in vals {
+                    collect_referenced_vars_in_word(w, out, capture_all);
+                }
+            }
+            collect_referenced_vars_in_block(&f.body, out, capture_all);
+        }
+        Stmt::ArithFor(f) => {
+            if let Some(a) = &f.initializer {
+                collect_arith_idents(&a.raw, out, capture_all);
+            }
+            if let Some(a) = &f.condition {
+                collect_arith_idents(&a.raw, out, capture_all);
+            }
+            if let Some(a) = &f.updater {
+                collect_arith_idents(&a.raw, out, capture_all);
+            }
+            collect_referenced_vars_in_block(&f.body, out, capture_all);
+        }
+        Stmt::Arith(a) => collect_arith_idents(&a.raw, out, capture_all),
+        Stmt::Loop(l) => {
+            collect_referenced_vars_in_block(&l.condition, out, capture_all);
+            collect_referenced_vars_in_block(&l.body, out, capture_all);
+            collect_referenced_vars_in_redirects(&l.redirects, out, capture_all);
+        }
+        Stmt::Block(b) => {
+            if b.is_subshell {
+                *capture_all = true;
+            }
+            collect_referenced_vars_in_block(b, out, capture_all);
+        }
+        Stmt::Test(t) => {
+            visit_test_expr_words(&t.expr, &mut |w| {
+                collect_referenced_vars_in_word(w, out, capture_all);
+            });
+        }
+        Stmt::AndOr(ao) => {
+            collect_referenced_vars_in_stmt(&ao.first, out, capture_all);
+            for r in &ao.rest {
+                collect_referenced_vars_in_stmt(&r.rhs, out, capture_all);
+            }
+        }
+        Stmt::Pipeline(p) => {
+            for c in &p.commands {
+                collect_referenced_vars_in_stmt(c, out, capture_all);
+            }
+        }
+        Stmt::Background(bg) => {
+            *capture_all = true;
+            collect_referenced_vars_in_stmt(&bg.inner, out, capture_all);
+        }
+        Stmt::Return { code, .. } => {
+            if let Some(w) = code {
+                collect_referenced_vars_in_word(w, out, capture_all);
+            }
+        }
+        Stmt::Source {
+            path, args, body, ..
+        } => {
+            if body.is_none() {
+                *capture_all = true;
+            }
+            collect_referenced_vars_in_word(path, out, capture_all);
+            for arg in args {
+                collect_referenced_vars_in_word(arg, out, capture_all);
+            }
+            if let Some(b) = body {
+                collect_referenced_vars_in_block(b, out, capture_all);
+            }
+        }
+        Stmt::Function(_) | Stmt::Unsupported { .. } | Stmt::RawRust { .. } => {}
     }
 }
 
@@ -367,6 +1054,16 @@ fn collect_functions_in_stmt(
         Stmt::Pipeline(p) => {
             collect_functions_in_stmts(
                 &p.commands,
+                functions,
+                redefined_functions,
+                fn_def_idents,
+                all_functions,
+                used,
+            );
+        }
+        Stmt::Background(bg) => {
+            collect_functions_in_stmts(
+                std::slice::from_ref(bg.inner.as_ref()),
                 functions,
                 redefined_functions,
                 fn_def_idents,
@@ -723,7 +1420,7 @@ fn emit_stmt(ctx: &CodegenCtx, scope: &mut Scope, stmt: &Stmt) -> TokenStream {
             } else {
                 let path_expr = emit_word_string_expr(scope, path);
                 let (args_setup, args_slice) = emit_command_args_setup(scope, args);
-                let post_sync = emit_post_call_sync(scope);
+                let (pre_sync, post_sync) = emit_local_vars_sync(scope);
                 let errexit_stmt = if scope.unguarded {
                     quote! {}
                 } else {
@@ -733,8 +1430,9 @@ fn emit_stmt(ctx: &CodegenCtx, scope: &mut Scope, stmt: &Stmt) -> TokenStream {
                     {
                         let __src_path = #path_expr;
                         #args_setup
+                        #(#pre_sync)*
                         let _ = __shell.source_file(&__src_path, #args_slice)?;
-                        #post_sync
+                        #(#post_sync)*
                         #errexit_stmt
                     }
                 }
@@ -744,6 +1442,8 @@ fn emit_stmt(ctx: &CodegenCtx, scope: &mut Scope, stmt: &Stmt) -> TokenStream {
             if block.is_subshell {
                 let mut sub_scope = scope.clone();
                 sub_scope.return_is_bool = false;
+                sub_scope.mut_ref_vars.clear();
+                sub_scope.readonly_ref_vars.clear();
                 let inner = emit_block_with(ctx, &mut sub_scope, block);
                 let shadows: Vec<TokenStream> = scope
                     .vars
@@ -868,6 +1568,7 @@ fn emit_stmt(ctx: &CodegenCtx, scope: &mut Scope, stmt: &Stmt) -> TokenStream {
         Stmt::Test(test_stmt) => emit_test_stmt(scope, test_stmt),
         Stmt::AndOr(and_or) => emit_and_or_stmt(ctx, scope, and_or),
         Stmt::Pipeline(pipeline) => emit_pipeline_stmt(ctx, scope, pipeline),
+        Stmt::Background(bg) => emit_background_stmt(ctx, scope, &bg.inner),
         Stmt::Unsupported { construct, raw, .. } => {
             quote! {
                 let _ = (#construct, #raw);
@@ -877,6 +1578,40 @@ fn emit_stmt(ctx: &CodegenCtx, scope: &mut Scope, stmt: &Stmt) -> TokenStream {
             Ok(stmts) => quote! { #(#stmts)* },
             Err(_) => quote! {},
         },
+    }
+}
+
+fn emit_background_stmt(ctx: &CodegenCtx, scope: &mut Scope, inner: &Stmt) -> TokenStream {
+    let mut sub_scope = scope.clone();
+    sub_scope.return_is_bool = false;
+    sub_scope.unguarded = true;
+    sub_scope.mut_ref_vars.clear();
+    sub_scope.readonly_ref_vars.clear();
+
+    let (pre_sync, _) = emit_local_vars_sync(scope);
+    let shadows: Vec<TokenStream> = scope
+        .vars
+        .values()
+        .map(|b| {
+            let ident = &b.ident;
+            match b.ty {
+                VarType::OwnedString | VarType::OwnedArray => {
+                    quote! { let mut #ident = #ident.clone(); }
+                }
+                VarType::StrSlice => quote! { let #ident = #ident; },
+            }
+        })
+        .collect();
+    let inner_tokens = emit_stmt(ctx, &mut sub_scope, inner);
+    quote! {
+        {
+            #(#pre_sync)*
+            __shell.spawn_background(|__shell| {
+                #(#shadows)*
+                #inner_tokens
+                Ok(())
+            })?;
+        }
     }
 }
 
@@ -1028,16 +1763,105 @@ fn stmt_has_uncontained_jump_or_pos_mut(stmt: &Stmt, loop_depth: usize) -> bool 
     }
 }
 
-fn outline_call_tokens(ctx: &CodegenCtx, scope: &Scope, helper_body: TokenStream) -> TokenStream {
+fn prepare_outline_capture(
+    scope: &Scope,
+    stmts: &[&Stmt],
+) -> (Scope, Vec<TokenStream>, Vec<TokenStream>, Vec<TokenStream>) {
+    let mut referenced = HashSet::new();
+    let mut capture_all = false;
+    collect_referenced_vars_in_stmts(stmts, &mut referenced, &mut capture_all);
+
+    let mut captured: Vec<(&String, &VarBinding)> = scope
+        .vars
+        .iter()
+        .filter(|(name, _)| capture_all || referenced.contains(name.as_str()))
+        .collect();
+    captured.sort_by_key(|(a, _)| *a);
+
+    let mut sub_scope = scope.clone();
+    sub_scope.return_is_bool = true;
+
+    let mut param_decls = Vec::new();
+    let mut param_silence = Vec::new();
+    let mut call_args = Vec::new();
+
+    for (bash_name, binding) in captured {
+        let ident = &binding.ident;
+        param_silence.push(quote! { let _ = &#ident; });
+        match (binding.ty, binding.readonly) {
+            (VarType::OwnedString, false) => {
+                sub_scope.mut_ref_vars.insert(bash_name.clone());
+                sub_scope.readonly_ref_vars.remove(bash_name);
+                param_decls.push(quote! { #ident: &mut String });
+                if scope.mut_ref_vars.contains(bash_name) {
+                    call_args.push(quote! { &mut *#ident });
+                } else {
+                    call_args.push(quote! { &mut #ident });
+                }
+            }
+            (VarType::OwnedArray, false) => {
+                sub_scope.mut_ref_vars.insert(bash_name.clone());
+                sub_scope.readonly_ref_vars.remove(bash_name);
+                param_decls.push(quote! { #ident: &mut Vec<String> });
+                if scope.mut_ref_vars.contains(bash_name) {
+                    call_args.push(quote! { &mut *#ident });
+                } else {
+                    call_args.push(quote! { &mut #ident });
+                }
+            }
+            (VarType::OwnedString, true) => {
+                sub_scope.mut_ref_vars.remove(bash_name);
+                sub_scope.readonly_ref_vars.insert(bash_name.clone());
+                param_decls.push(quote! { #ident: &String });
+                if scope.readonly_ref_vars.contains(bash_name) {
+                    call_args.push(quote! { &*#ident });
+                } else {
+                    call_args.push(quote! { &#ident });
+                }
+            }
+            (VarType::OwnedArray, true) => {
+                sub_scope.mut_ref_vars.remove(bash_name);
+                sub_scope.readonly_ref_vars.insert(bash_name.clone());
+                param_decls.push(quote! { #ident: &Vec<String> });
+                if scope.readonly_ref_vars.contains(bash_name) {
+                    call_args.push(quote! { &*#ident });
+                } else {
+                    call_args.push(quote! { &#ident });
+                }
+            }
+            (VarType::StrSlice, _) => {
+                sub_scope.mut_ref_vars.remove(bash_name);
+                sub_scope.readonly_ref_vars.remove(bash_name);
+                param_decls.push(quote! { #ident: &str });
+                call_args.push(quote! { #ident });
+            }
+        }
+    }
+
+    (sub_scope, param_decls, param_silence, call_args)
+}
+
+fn outline_stmts_with(
+    ctx: &CodegenCtx,
+    scope: &Scope,
+    stmts: &[&Stmt],
+    emit_body: impl FnOnce(&mut Scope) -> TokenStream,
+) -> TokenStream {
+    let (mut sub_scope, param_decls, param_silence, call_args) =
+        prepare_outline_capture(scope, stmts);
+    let helper_body = emit_body(&mut sub_scope);
+
     let id = ctx.outline_counter.get();
     ctx.outline_counter.set(id + 1);
     let helper_ident = format_ident!("__bash2rust_outline_{id}");
     ctx.outlined_fns.borrow_mut().push(quote! {
         fn #helper_ident(
             __shell: &mut bash2rust_runtime::ShellState,
-            args: &[&str],
+            args: &[&str]
+            #(, #param_decls)*
         ) -> Result<bool, Box<dyn std::error::Error>> {
             let _ = &args;
+            #(#param_silence)*
             #helper_body
             Ok(false)
         }
@@ -1053,7 +1877,7 @@ fn outline_call_tokens(ctx: &CodegenCtx, scope: &Scope, helper_body: TokenStream
         quote! { () }
     };
     quote! {
-        if #helper_ident(__shell, #args_arg)? {
+        if #helper_ident(__shell, #args_arg #(, #call_args)*)? {
             return Ok(#ret_val);
         }
     }
@@ -1069,7 +1893,6 @@ fn maybe_outline_block(
         || !scope.in_function
         || scope.in_source
         || scope.unguarded
-        || !scope.vars.is_empty()
         || block_cost(block) < threshold
         || block
             .statements
@@ -1078,14 +1901,14 @@ fn maybe_outline_block(
     {
         return None;
     }
-    let mut sub_scope = scope.clone();
-    sub_scope.return_is_bool = true;
-    let helper_body = if block_cost(block) >= 80 {
-        emit_block_or_chunked(ctx, &mut sub_scope, block)
-    } else {
-        emit_block_with(ctx, &mut sub_scope, block)
-    };
-    Some(outline_call_tokens(ctx, scope, helper_body))
+    let stmt_refs: Vec<&Stmt> = block.statements.iter().collect();
+    Some(outline_stmts_with(ctx, scope, &stmt_refs, |sub_scope| {
+        if block_cost(block) >= 80 {
+            emit_block_or_chunked(ctx, sub_scope, block)
+        } else {
+            emit_block_with(ctx, sub_scope, block)
+        }
+    }))
 }
 
 fn emit_block_or_chunked(ctx: &CodegenCtx, scope: &mut Scope, block: &Block) -> TokenStream {
@@ -1093,7 +1916,6 @@ fn emit_block_or_chunked(ctx: &CodegenCtx, scope: &mut Scope, block: &Block) -> 
         || !scope.in_function
         || scope.in_source
         || scope.unguarded
-        || !scope.vars.is_empty()
         || block_cost(block) < 80
     {
         return emit_block_with(ctx, scope, block);
@@ -1111,14 +1933,11 @@ fn emit_block_or_chunked(ctx: &CodegenCtx, scope: &mut Scope, block: &Block) -> 
             return;
         }
         if *chunk_cost >= 40 {
-            let mut sub_scope = scope.clone();
-            sub_scope.return_is_bool = true;
-            let stmts: Vec<TokenStream> = chunk
-                .iter()
-                .map(|s| emit_stmt(ctx, &mut sub_scope, s))
-                .collect();
-            let body = quote! { #(#stmts)* };
-            out.push(outline_call_tokens(ctx, scope, body));
+            out.push(outline_stmts_with(ctx, scope, chunk, |sub_scope| {
+                let stmts: Vec<TokenStream> =
+                    chunk.iter().map(|s| emit_stmt(ctx, sub_scope, s)).collect();
+                quote! { #(#stmts)* }
+            }));
         } else {
             for s in chunk.iter() {
                 out.push(emit_stmt(ctx, scope, s));
@@ -1150,9 +1969,18 @@ fn emit_block_or_chunked(ctx: &CodegenCtx, scope: &mut Scope, block: &Block) -> 
 
 fn emit_function_def(ctx: &CodegenCtx, fn_ident: &syn::Ident, func: &FunctionDef) -> TokenStream {
     let mut fn_scope = Scope::from_ctx(ctx, true);
+    collect_int_vars_in_stmts(&func.body.statements, &mut fn_scope.int_vars_in_program);
+    let mut all_fn_locals = Vec::new();
+    for stmt in &func.body.statements {
+        collect_stmt_local_assigns(stmt, &mut all_fn_locals);
+    }
+    for (name, _) in &all_fn_locals {
+        fn_scope.local_vars.insert(name.clone());
+    }
+    let will_chunk = ctx.allow_outline && block_cost(&func.body) >= 80;
     let mut local_nested = Vec::new();
     for stmt in &func.body.statements {
-        if !matches!(stmt, Stmt::Assign(_)) {
+        if will_chunk || !matches!(stmt, Stmt::Assign(_)) {
             collect_stmt_local_assigns(stmt, &mut local_nested);
         }
     }
@@ -1173,6 +2001,14 @@ fn emit_function_def(ctx: &CodegenCtx, fn_ident: &syn::Ident, func: &FunctionDef
         }
     }
     let body = emit_block_or_chunked(ctx, &mut fn_scope, &func.body);
+    let (save_ifs, restore_ifs) = if fn_scope.vars.contains_key("IFS") {
+        (
+            quote! { let __saved_fn_ifs = __shell.ifs.clone(); },
+            quote! { __shell.ifs = __saved_fn_ifs; },
+        )
+    } else {
+        (quote! {}, quote! {})
+    };
 
     let fn_name_lit = func.name.clone();
     quote! {
@@ -1180,6 +2016,7 @@ fn emit_function_def(ctx: &CodegenCtx, fn_ident: &syn::Ident, func: &FunctionDef
             let _ = &mut *__shell;
             __shell.set_positional_args(__raw_args);
             __shell.push_func_with_args(#fn_name_lit, __raw_args);
+            #save_ifs
             let __fn_res: Result<(), Box<dyn std::error::Error>> = (|| {
                 #[allow(unused_mut)]
                 let mut __pos_storage: Vec<String> = Vec::new();
@@ -1191,6 +2028,7 @@ fn emit_function_def(ctx: &CodegenCtx, fn_ident: &syn::Ident, func: &FunctionDef
                 #body
                 Ok(())
             })();
+            #restore_ifs
             __shell.pop_func();
             __fn_res
         }
@@ -1210,7 +2048,7 @@ pub fn emit_assignment(assign: &Assignment) -> TokenStream {
 
 fn word_has_command_subst(word: &Word) -> bool {
     word.parts.iter().any(|p| match p {
-        WordPart::CommandSubst(_) => true,
+        WordPart::CommandSubst(_) | WordPart::ProcessSubst { .. } => true,
         WordPart::ParamExpansion {
             op: ParamExpansionOp::UseDefault { default, .. },
             ..
@@ -1228,7 +2066,7 @@ fn assign_has_command_subst(val: &AssignValue) -> bool {
 
 fn emit_assignment_with(scope: &mut Scope, assign: &Assignment) -> TokenStream {
     let body = emit_assignment_with_inner(scope, assign);
-    let nameref_sync = if !scope.in_function {
+    let nameref_sync = if !scope.in_function && scope.has_namerefs {
         let post_sync = emit_post_call_sync(scope);
         if post_sync.is_empty() {
             quote! {}
@@ -1290,6 +2128,9 @@ fn emit_assignment_with_inner(scope: &mut Scope, assign: &Assignment) -> TokenSt
 
     match &assign.target {
         AssignTarget::Variable { name } => {
+            if assign.qualifier == VarQualifier::Local && scope.in_function {
+                scope.local_vars.insert(name.clone());
+            }
             let use_global_shell = scope.in_function
                 && assign.qualifier != VarQualifier::Local
                 && scope.get(name).is_none();
@@ -1388,12 +2229,17 @@ fn emit_assignment_with_inner(scope: &mut Scope, assign: &Assignment) -> TokenSt
 
             if assign.append {
                 let was_str_slice = scope.get(name).is_some_and(|b| b.ty == VarType::StrSlice);
+                let lhs_assign = var_assign_lhs(scope, name, &ident);
                 let init_owned = if already_owned {
                     quote! {}
-                } else if was_str_slice {
-                    quote! { let mut #ident = #ident.to_owned(); }
                 } else {
-                    quote! { let mut #ident = String::new(); }
+                    scope.mut_ref_vars.remove(name);
+                    scope.readonly_ref_vars.remove(name);
+                    if was_str_slice {
+                        quote! { let mut #ident = #ident.to_owned(); }
+                    } else {
+                        quote! { let mut #ident = String::new(); }
+                    }
                 };
                 match &assign.value {
                     AssignValue::Scalar(word) => {
@@ -1404,14 +2250,36 @@ fn emit_assignment_with_inner(scope: &mut Scope, assign: &Assignment) -> TokenSt
                             let se = emit_word_string_expr(scope, word);
                             quote! { #se }
                         };
-                        quote! {
-                            #init_owned
-                            {
-                                let __append_val = #s_expr;
-                                #ident.push_str(&__append_val);
+                        if scope.int_vars_in_program.contains(name) {
+                            let append_lhs = if already_owned {
+                                lhs_assign
+                            } else {
+                                quote! { #ident }
+                            };
+                            let append_fn =
+                                if scope.in_function && assign.qualifier == VarQualifier::Local {
+                                    quote! { append_local_var_eval }
+                                } else {
+                                    quote! { append_var_eval }
+                                };
+                            quote! {
+                                #init_owned
+                                {
+                                    let __append_val = #s_expr;
+                                    #append_lhs = __shell.#append_fn(#name, #ident.as_str(), &__append_val);
+                                }
+                                #ifs_update
                             }
-                            #shell_sync
-                            #ifs_update
+                        } else {
+                            quote! {
+                                #init_owned
+                                {
+                                    let __append_val = #s_expr;
+                                    #ident.push_str(&__append_val);
+                                }
+                                #shell_sync
+                                #ifs_update
+                            }
                         }
                     }
                     AssignValue::Array(items) => {
@@ -1427,6 +2295,28 @@ fn emit_assignment_with_inner(scope: &mut Scope, assign: &Assignment) -> TokenSt
                     }
                 }
             } else {
+                let lhs_assign = var_assign_lhs(scope, name, &ident);
+                let is_int_scalar = !is_array_val && scope.int_vars_in_program.contains(name);
+                let eval_block = if is_int_scalar {
+                    let set_fn = if scope.in_function && assign.qualifier == VarQualifier::Local {
+                        quote! { set_local_var_eval }
+                    } else {
+                        quote! { set_var_eval }
+                    };
+                    quote! {
+                        {
+                            let __int_raw = #val_expr;
+                            __shell.#set_fn(#name, __int_raw)
+                        }
+                    }
+                } else {
+                    val_expr
+                };
+                let effective_shell_sync = if is_int_scalar {
+                    quote! {}
+                } else {
+                    shell_sync
+                };
                 let ty_ann = if matches!(&assign.value, AssignValue::Array(items) if items.is_empty())
                 {
                     quote! { : Vec<String> }
@@ -1436,25 +2326,29 @@ fn emit_assignment_with_inner(scope: &mut Scope, assign: &Assignment) -> TokenSt
                 match assign.qualifier {
                     VarQualifier::Readonly => {
                         scope.mark_readonly(name);
+                        scope.mut_ref_vars.remove(name);
+                        scope.readonly_ref_vars.remove(name);
                         quote! {
-                            let #ident #ty_ann = #val_expr;
-                            #shell_sync
+                            let #ident #ty_ann = #eval_block;
+                            #effective_shell_sync
                             #ifs_update
                         }
                     }
                     VarQualifier::Export => {
                         if already_owned {
                             quote! {
-                                #ident = #val_expr;
-                                std::env::set_var(#name, &#ident);
-                                #shell_sync
+                                #lhs_assign = #eval_block;
+                                std::env::set_var(#name, #ident.as_str());
+                                #effective_shell_sync
                                 #ifs_update
                             }
                         } else {
+                            scope.mut_ref_vars.remove(name);
+                            scope.readonly_ref_vars.remove(name);
                             quote! {
-                                let mut #ident #ty_ann = #val_expr;
-                                std::env::set_var(#name, &#ident);
-                                #shell_sync
+                                let mut #ident #ty_ann = #eval_block;
+                                std::env::set_var(#name, #ident.as_str());
+                                #effective_shell_sync
                                 #ifs_update
                             }
                         }
@@ -1462,14 +2356,16 @@ fn emit_assignment_with_inner(scope: &mut Scope, assign: &Assignment) -> TokenSt
                     VarQualifier::Global | VarQualifier::Local => {
                         if already_owned {
                             quote! {
-                                #ident = #val_expr;
-                                #shell_sync
+                                #lhs_assign = #eval_block;
+                                #effective_shell_sync
                                 #ifs_update
                             }
                         } else {
+                            scope.mut_ref_vars.remove(name);
+                            scope.readonly_ref_vars.remove(name);
                             quote! {
-                                let mut #ident #ty_ann = #val_expr;
-                                #shell_sync
+                                let mut #ident #ty_ann = #eval_block;
+                                #effective_shell_sync
                                 #ifs_update
                             }
                         }
@@ -1481,28 +2377,48 @@ fn emit_assignment_with_inner(scope: &mut Scope, assign: &Assignment) -> TokenSt
             let assoc_key_expr = emit_assoc_key_expr(scope, index);
             if scope.in_function && scope.get(name).is_none() {
                 if let Ok(idx) = index.trim().parse::<usize>() {
+                    let assoc_op = if assign.append {
+                        quote! { __shell.append_assoc_elem(#name, __key, &__val); }
+                    } else {
+                        quote! { __shell.set_assoc_elem(#name, __key, __val); }
+                    };
+                    let arr_op = if assign.append {
+                        quote! { __shell.append_array_elem(#name, #idx, &__val); }
+                    } else {
+                        quote! { __shell.set_array_elem(#name, #idx, __val); }
+                    };
                     return quote! {
                         {
                             let __val = #val_expr;
                             if __shell.is_assoc_array(#name) {
                                 let __key = #assoc_key_expr;
-                                __shell.set_assoc_elem(#name, __key, __val);
+                                #assoc_op
                             } else {
-                                __shell.set_array_elem(#name, #idx, __val);
+                                #arr_op
                             }
                         }
                     };
                 }
                 let idx_i64 = emit_arith_eval_i64(scope, index);
+                let assoc_op = if assign.append {
+                    quote! { __shell.append_assoc_elem(#name, __key, &__val); }
+                } else {
+                    quote! { __shell.set_assoc_elem(#name, __key, __val); }
+                };
+                let arr_op = if assign.append {
+                    quote! { __shell.append_array_elem(#name, __idx, &__val); }
+                } else {
+                    quote! { __shell.set_array_elem(#name, __idx, __val); }
+                };
                 return quote! {
                     {
                         let __val = #val_expr;
                         if __shell.is_assoc_array(#name) {
                             let __key = #assoc_key_expr;
-                            __shell.set_assoc_elem(#name, __key, __val);
+                            #assoc_op
                         } else {
                             let __idx = (#idx_i64).max(0) as usize;
-                            __shell.set_array_elem(#name, __idx, __val);
+                            #arr_op
                         }
                     }
                 };
@@ -1512,6 +2428,8 @@ fn emit_assignment_with_inner(scope: &mut Scope, assign: &Assignment) -> TokenSt
             let decl_stmt = if already_owned {
                 quote! {}
             } else {
+                scope.mut_ref_vars.remove(name);
+                scope.readonly_ref_vars.remove(name);
                 quote! { let mut #ident: Vec<String> = Vec::new(); }
             };
             let shell_sync = if !scope.in_function {
@@ -1519,36 +2437,57 @@ fn emit_assignment_with_inner(scope: &mut Scope, assign: &Assignment) -> TokenSt
             } else {
                 quote! {}
             };
+            let assoc_op = if assign.append {
+                quote! { __shell.append_assoc_elem(#name, __key, &__val); }
+            } else {
+                quote! { __shell.set_assoc_elem(#name, __key, __val); }
+            };
             if let Ok(idx) = index.trim().parse::<usize>() {
                 let idx_lit = syn::Index::from(idx);
+                let vec_write = if assign.append {
+                    quote! {
+                        let __append_val = #val_expr;
+                        #ident[#idx_lit].push_str(&__append_val);
+                    }
+                } else {
+                    quote! { #ident[#idx_lit] = #val_expr; }
+                };
                 quote! {
                     #decl_stmt
                     if __shell.is_assoc_array(#name) {
                         let __key = #assoc_key_expr;
                         let __val = #val_expr;
-                        __shell.set_assoc_elem(#name, __key, __val);
+                        #assoc_op
                     } else {
                         if #idx >= #ident.len() {
                             #ident.resize(#idx + 1, String::new());
                         }
-                        #ident[#idx_lit] = #val_expr;
+                        #vec_write
                         #shell_sync
                     }
                 }
             } else {
                 let idx_i64 = emit_arith_eval_i64(scope, index);
+                let vec_write = if assign.append {
+                    quote! {
+                        let __append_val = #val_expr;
+                        #ident[__idx].push_str(&__append_val);
+                    }
+                } else {
+                    quote! { #ident[__idx] = #val_expr; }
+                };
                 quote! {
                     #decl_stmt
                     if __shell.is_assoc_array(#name) {
                         let __key = #assoc_key_expr;
                         let __val = #val_expr;
-                        __shell.set_assoc_elem(#name, __key, __val);
+                        #assoc_op
                     } else {
                         let __idx = (#idx_i64).max(0) as usize;
                         if __idx >= #ident.len() {
                             #ident.resize(__idx + 1, String::new());
                         }
-                        #ident[__idx] = #val_expr;
+                        #vec_write
                         #shell_sync
                     }
                 }
@@ -1880,6 +2819,8 @@ fn emit_for_stmt_with(ctx: &CodegenCtx, scope: &mut Scope, for_stmt: &ForStmt) -
         VarType::OwnedString
     };
     let var_ident = body_scope.declare(&for_stmt.variable, var_ty);
+    body_scope.mut_ref_vars.remove(&for_stmt.variable);
+    body_scope.readonly_ref_vars.remove(&for_stmt.variable);
     let body = emit_block_with(ctx, &mut body_scope, &for_stmt.body);
 
     let (iter_ident, own_binding) = if for_stmt.values.is_some() && var_mutated_in_body {
@@ -1952,7 +2893,7 @@ fn emit_arith_for_stmt_with(
         .as_ref()
         .map(|a| {
             let e = emit_arith_eval_i64(scope, &a.raw);
-            quote! { #e != 0 }
+            quote! { (#e) != 0 }
         })
         .unwrap_or_else(|| quote! { true });
 
@@ -1968,12 +2909,30 @@ fn emit_arith_for_stmt_with(
     let mut body_scope = scope.clone();
     let body = emit_block_with(ctx, &mut body_scope, &arith.body);
 
-    quote! {
-        {
-            #init_stmt
-            while #cond_expr {
-                #body
-                #step_stmt
+    if arith.updater.is_some() {
+        quote! {
+            {
+                #init_stmt
+                let mut __first_iter = true;
+                while {
+                    if __first_iter {
+                        __first_iter = false;
+                    } else {
+                        #step_stmt
+                    };
+                    #cond_expr
+                } {
+                    #body
+                }
+            }
+        }
+    } else {
+        quote! {
+            {
+                #init_stmt
+                while #cond_expr {
+                    #body
+                }
             }
         }
     }
@@ -2024,48 +2983,30 @@ fn emit_loop_stmt_with(ctx: &CodegenCtx, scope: &mut Scope, loop_stmt: &LoopStmt
         },
     };
 
-    if loop_stmt.redirects.is_empty() {
+    let has_stdin_redir = loop_stmt.redirects.iter().any(|r| {
+        r.fd == Some(0)
+            || (r.fd.is_none()
+                && matches!(
+                    r.kind,
+                    RedirectKind::Input
+                        | RedirectKind::ReadWrite
+                        | RedirectKind::HereDoc { .. }
+                        | RedirectKind::HereString
+                        | RedirectKind::InputProcSubst
+                        | RedirectKind::DupInput { .. }
+                ))
+    });
+    if !has_stdin_redir {
         loop_tokens
     } else {
         let (redir_bindings, redir_specs) =
             emit_redirect_specs_with_bindings(scope, &loop_stmt.redirects);
-        let guarded_cond = quote! {
-            {
-                __shell.set_stdin_state(__loop_stdin.take().unwrap_or_default());
-                let __c = #cond;
-                __loop_stdin = Some(__shell.take_stdin_state());
-                __c
-            }
-        };
-        let guarded_loop = match loop_stmt.loop_kind {
-            LoopKind::While => quote! {
-                {
-                    let mut __loop_status: i32 = 0;
-                    while #guarded_cond {
-                        #body
-                        __loop_status = __shell.last_status;
-                    }
-                    __shell.set_status(__loop_status);
-                }
-            },
-            LoopKind::Until => quote! {
-                {
-                    let mut __loop_status: i32 = 0;
-                    while !(#guarded_cond) {
-                        #body
-                        __loop_status = __shell.last_status;
-                    }
-                    __shell.set_status(__loop_status);
-                }
-            },
-        };
         quote! {
             {
                 #(#redir_bindings)*
                 let __outer_stdin = __shell.take_stdin_state();
                 __shell.push_stdin_from_redirects(&[#(#redir_specs),*])?;
-                let mut __loop_stdin = Some(__shell.take_stdin_state());
-                #guarded_loop
+                #loop_tokens
                 __shell.set_stdin_state(__outer_stdin);
             }
         }
@@ -2125,11 +3066,27 @@ fn emit_test_expr_with(scope: &Scope, expr: &TestExpr) -> TokenStream {
             }
         }
         TestExpr::Binary { op, lhs, rhs } => {
+            if matches!(*op, BinaryTestOp::RegexMatch | BinaryTestOp::StrContains) {
+                let lhs_str = emit_word_string_expr(scope, lhs);
+                let rhs_str = emit_word_string_expr(scope, rhs);
+                let method = if *op == BinaryTestOp::RegexMatch {
+                    quote! { test_regex_match }
+                } else {
+                    quote! { test_str_contains }
+                };
+                return quote! {{
+                    let __re_lhs = #lhs_str;
+                    let __re_rhs = #rhs_str;
+                    __shell.#method(&__re_lhs, &__re_rhs)
+                }};
+            }
             let lhs_expr = emit_word_str_expr(scope, lhs);
             let rhs_expr = emit_word_str_expr(scope, rhs);
             match op {
                 BinaryTestOp::StrEq => quote! { (#lhs_expr) == (#rhs_expr) },
                 BinaryTestOp::StrNe => quote! { (#lhs_expr) != (#rhs_expr) },
+                BinaryTestOp::StrLt => quote! { (#lhs_expr) < (#rhs_expr) },
+                BinaryTestOp::StrGt => quote! { (#lhs_expr) > (#rhs_expr) },
                 BinaryTestOp::IntEq => {
                     quote! { bash2rust_runtime::test_int_eq(#lhs_expr, #rhs_expr) }
                 }
@@ -2148,9 +3105,7 @@ fn emit_test_expr_with(scope: &Scope, expr: &TestExpr) -> TokenStream {
                 BinaryTestOp::IntGe => {
                     quote! { bash2rust_runtime::test_int_ge(#lhs_expr, #rhs_expr) }
                 }
-                BinaryTestOp::RegexMatch => {
-                    quote! { __shell.test_regex_match(#lhs_expr, #rhs_expr) }
-                }
+                BinaryTestOp::RegexMatch | BinaryTestOp::StrContains => unreachable!(),
                 BinaryTestOp::PatternMatch => {
                     let pat_expr = emit_word_pattern_expr(scope, rhs);
                     quote! { bash2rust_runtime::pattern_match(#pat_expr, #lhs_expr) }
@@ -2196,7 +3151,29 @@ fn emit_cmd_env_assignment(scope: &mut Scope, a: &Assignment) -> TokenStream {
     emit_assignment_with(scope, a)
 }
 
+fn word_has_proc_subst(word: &Word) -> bool {
+    word.parts
+        .iter()
+        .any(|p| matches!(p, WordPart::ProcessSubst { .. }))
+}
+
 fn emit_command_call(ctx: &CodegenCtx, scope: &mut Scope, cmd: &CommandCall) -> TokenStream {
+    let has_ps = cmd.args.iter().any(word_has_proc_subst);
+    let body = emit_command_call_inner(ctx, scope, cmd);
+    if has_ps {
+        quote! {
+            {
+                let __ps_mark = __shell.proc_subst_mark();
+                #body
+                __shell.cleanup_proc_subst(__ps_mark);
+            }
+        }
+    } else {
+        body
+    }
+}
+
+fn emit_command_call_inner(ctx: &CodegenCtx, scope: &mut Scope, cmd: &CommandCall) -> TokenStream {
     let env_stmts: Vec<TokenStream> = cmd
         .env_assignments
         .iter()
@@ -2221,49 +3198,7 @@ fn emit_command_call(ctx: &CodegenCtx, scope: &mut Scope, cmd: &CommandCall) -> 
     // Shell `eval` builtin: sync in-scope bindings, evaluate joined args, and sync back.
     if name_word.raw == "eval" {
         let (args_setup, args_slice) = emit_command_args_setup(scope, &cmd.args);
-        let pre_sync: Vec<TokenStream> = scope
-            .vars
-            .iter()
-            .filter_map(|(bash_name, binding)| {
-                if binding.readonly {
-                    return None;
-                }
-                let ident = &binding.ident;
-                match binding.ty {
-                    VarType::OwnedString => Some(quote! {
-                        __shell.set_var(#bash_name, #ident.clone());
-                    }),
-                    VarType::OwnedArray => Some(quote! {
-                        __shell.set_array(#bash_name, #ident.clone());
-                    }),
-                    VarType::StrSlice => None,
-                }
-            })
-            .collect();
-        let post_sync: Vec<TokenStream> = scope
-            .vars
-            .iter()
-            .filter_map(|(bash_name, binding)| {
-                if binding.readonly {
-                    return None;
-                }
-                let ident = &binding.ident;
-                match binding.ty {
-                    VarType::OwnedString => Some(quote! {
-                        if let Some(__v) = __shell.get_var(#bash_name) {
-                            #ident = __v.to_owned();
-                        }
-                    }),
-                    VarType::OwnedArray => Some(quote! {
-                        let __arr = __shell.get_array(#bash_name);
-                        if !__arr.is_empty() {
-                            #ident = __arr.to_vec();
-                        }
-                    }),
-                    VarType::StrSlice => None,
-                }
-            })
-            .collect();
+        let (pre_sync, post_sync) = emit_local_vars_sync(scope);
         let errexit_stmt = if scope.unguarded {
             quote! {}
         } else {
@@ -2324,21 +3259,25 @@ fn emit_command_call(ctx: &CodegenCtx, scope: &mut Scope, cmd: &CommandCall) -> 
                 unset_stmts.push(quote! { __shell.unset_var("IFS"); });
             } else if let Some(binding) = scope.get(&var_name) {
                 let ident = binding.ident.clone();
-                match binding.ty {
-                    VarType::OwnedString => {
-                        unset_stmts.push(quote! {
-                            #ident.clear();
-                            __shell.unset_var(#var_name);
-                        });
-                    }
-                    VarType::OwnedArray => {
-                        unset_stmts.push(quote! {
-                            #ident.clear();
-                            __shell.unset_var(#var_name);
-                        });
-                    }
-                    VarType::StrSlice => {
-                        unset_stmts.push(quote! { __shell.unset_var(#var_name); });
+                if binding.readonly {
+                    unset_stmts.push(quote! { __shell.unset_var(#var_name); });
+                } else {
+                    match binding.ty {
+                        VarType::OwnedString => {
+                            unset_stmts.push(quote! {
+                                #ident.clear();
+                                __shell.unset_var(#var_name);
+                            });
+                        }
+                        VarType::OwnedArray => {
+                            unset_stmts.push(quote! {
+                                #ident.clear();
+                                __shell.unset_var(#var_name);
+                            });
+                        }
+                        VarType::StrSlice => {
+                            unset_stmts.push(quote! { __shell.unset_var(#var_name); });
+                        }
                     }
                 }
             } else {
@@ -2448,11 +3387,11 @@ fn emit_command_call(ctx: &CodegenCtx, scope: &mut Scope, cmd: &CommandCall) -> 
     {
         let target_name = unquote_bash_word(&effective_args[1].raw);
         if let Some(binding) = scope.get(&target_name) {
-            if binding.ty == VarType::OwnedString {
-                let ident = &binding.ident;
+            if binding.ty == VarType::OwnedString && !binding.readonly {
+                let lhs_assign = var_assign_lhs(scope, &target_name, &binding.ident);
                 quote! {
                     if let Some(__pv) = __shell.get_var(#target_name) {
-                        #ident = __pv.to_owned();
+                        #lhs_assign = __pv.to_owned();
                     }
                 }
             } else {
@@ -2465,17 +3404,30 @@ fn emit_command_call(ctx: &CodegenCtx, scope: &mut Scope, cmd: &CommandCall) -> 
         quote! {}
     };
 
+    let (src_pre_sync, src_post_sync) = if matches!(effective_name.raw.as_str(), "source" | ".") {
+        emit_local_vars_sync(scope)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let read_sync = emit_read_vars_sync(scope, &effective_name.raw, effective_args);
+
     let call = if cmd.redirects.is_empty() {
         let dyn_dispatch = if is_dynamic_cmd && !bypass_fns {
             quote! {
                 if __dispatch_dynamic_fn(#shell_arg, #prog_ref, #args_slice)?.is_some() {
                     #post_sync
                 } else {
+                    #(#src_pre_sync)*
                     let _ = __shell.run_command(#prog_ref, #args_slice)?;
+                    #(#src_post_sync)*
                 }
             }
         } else {
-            quote! { let _ = __shell.run_command(#prog_ref, #args_slice)?; }
+            quote! {
+                #(#src_pre_sync)*
+                let _ = __shell.run_command(#prog_ref, #args_slice)?;
+                #(#src_post_sync)*
+            }
         };
         let guarded_dispatch = if can_be_empty_noop {
             quote! {
@@ -2494,19 +3446,46 @@ fn emit_command_call(ctx: &CodegenCtx, scope: &mut Scope, cmd: &CommandCall) -> 
                 #args_setup
                 #guarded_dispatch
                 #printf_v_sync
+                #read_sync
                 #errexit_stmt
             }
         }
     } else {
         let (redir_bindings, redir_specs) =
             emit_redirect_specs_with_bindings(scope, &cmd.redirects);
-        let run_redir = quote! {
+        let redir_specs_in = redir_specs.clone();
+        let redir_specs_out = redir_specs.clone();
+        let run_ext_redir = quote! {
+            #(#src_pre_sync)*
             let _ = __shell.run_command_with_redirects(
                 #prog_ref,
                 #args_slice,
                 &[],
                 &[#(#redir_specs),*],
             )?;
+            #(#src_post_sync)*
+        };
+        let run_redir = if is_dynamic_cmd && !bypass_fns {
+            quote! {
+                let __saved_dyn_stdin = __shell.peek_stdin_state();
+                __shell.push_stdin_from_redirects(&[#(#redir_specs_in),*])?;
+                __shell.push_stdout_capture();
+                __shell.push_stderr_capture();
+                if __dispatch_dynamic_fn(#shell_arg, #prog_ref, #args_slice)?.is_some() {
+                    let __dyn_out = __shell.pop_stdout_capture_raw();
+                    let __dyn_err = __shell.pop_stderr_capture_raw();
+                    __shell.set_stdin_state(__saved_dyn_stdin);
+                    __shell.apply_captured_stdio_redirects(&__dyn_out, &__dyn_err, &[#(#redir_specs_out),*])?;
+                    #post_sync
+                } else {
+                    let _ = __shell.pop_stdout_capture_raw();
+                    let _ = __shell.pop_stderr_capture_raw();
+                    __shell.set_stdin_state(__saved_dyn_stdin);
+                    #run_ext_redir
+                }
+            }
+        } else {
+            run_ext_redir
         };
         let guarded_redir = if can_be_empty_noop {
             let (_, redir_specs_empty) = emit_redirect_specs_with_bindings(scope, &cmd.redirects);
@@ -2528,6 +3507,7 @@ fn emit_command_call(ctx: &CodegenCtx, scope: &mut Scope, cmd: &CommandCall) -> 
                 #(#redir_bindings)*
                 #guarded_redir
                 #printf_v_sync
+                #read_sync
                 #errexit_stmt
             }
         }
@@ -2575,28 +3555,52 @@ fn emit_redirect_specs_with_bindings(
     for (idx, redir) in redirects.iter().enumerate() {
         let default_fd = match redir.kind {
             RedirectKind::Input
+            | RedirectKind::ReadWrite
             | RedirectKind::HereString
             | RedirectKind::HereDoc { .. }
             | RedirectKind::InputProcSubst
-            | RedirectKind::ReadWriteProcSubst => 0u32,
+            | RedirectKind::ReadWriteProcSubst
+            | RedirectKind::DupInput { .. } => 0u32,
             RedirectKind::OutputTruncate
             | RedirectKind::OutputAppend
             | RedirectKind::DupOutput { .. }
             | RedirectKind::CloseFd => 1u32,
         };
         let fd = redir.fd.unwrap_or(default_fd);
+        let mut emit_path_target = || -> TokenStream {
+            if redir.target.parts.iter().any(|p| {
+                matches!(
+                    p,
+                    WordPart::CommandSubst(_)
+                        | WordPart::ProcessSubst { .. }
+                        | WordPart::ArithExpansion(_)
+                        | WordPart::ParamExpansion { .. }
+                )
+            }) {
+                let s_expr = emit_word_string_expr(scope, &redir.target);
+                let target_ident = format_ident!("__redir_target_{idx}");
+                bindings.push(quote! { let #target_ident = #s_expr; });
+                quote! { #target_ident.as_str() }
+            } else {
+                emit_word_str_expr(scope, &redir.target)
+            }
+        };
         let mode = match redir.kind {
             RedirectKind::OutputTruncate => {
-                let target_expr = emit_word_str_expr(scope, &redir.target);
+                let target_expr = emit_path_target();
                 quote! { bash2rust_runtime::RedirectMode::OutputTruncate(#target_expr) }
             }
             RedirectKind::OutputAppend => {
-                let target_expr = emit_word_str_expr(scope, &redir.target);
+                let target_expr = emit_path_target();
                 quote! { bash2rust_runtime::RedirectMode::OutputAppend(#target_expr) }
             }
             RedirectKind::Input => {
-                let target_expr = emit_word_str_expr(scope, &redir.target);
+                let target_expr = emit_path_target();
                 quote! { bash2rust_runtime::RedirectMode::Input(#target_expr) }
+            }
+            RedirectKind::ReadWrite => {
+                let target_expr = emit_path_target();
+                quote! { bash2rust_runtime::RedirectMode::ReadWrite(#target_expr) }
             }
             RedirectKind::HereString => {
                 let s_expr = emit_word_string_expr(scope, &redir.target);
@@ -2617,12 +3621,15 @@ fn emit_redirect_specs_with_bindings(
                 let buf_ident = format_ident!("__redir_buf_{idx}");
                 if let Some(inner_stmt) = &redir.proc_subst {
                     let subst_expr =
-                        emit_command_subst_raw_expr(scope, inner_stmt, &redir.target.raw);
+                        emit_command_subst_raw_bytes_expr(scope, inner_stmt, &redir.target.raw);
                     bindings.push(quote! { let #buf_ident = #subst_expr; });
                 } else {
-                    bindings.push(quote! { let #buf_ident = String::new(); });
+                    bindings.push(quote! { let #buf_ident = Vec::<u8>::new(); });
                 }
-                quote! { bash2rust_runtime::RedirectMode::InputBytes(#buf_ident.as_bytes()) }
+                quote! { bash2rust_runtime::RedirectMode::InputBytes(#buf_ident.as_slice()) }
+            }
+            RedirectKind::DupInput { target_fd } => {
+                quote! { bash2rust_runtime::RedirectMode::DupInput { target_fd: #target_fd } }
             }
             RedirectKind::DupOutput { target_fd } => {
                 if fd == 1 && target_fd == 2 {
@@ -2678,6 +3685,23 @@ fn emit_and_or_bool(ctx: &CodegenCtx, scope: &mut Scope, and_or: &AndOrStmt) -> 
 }
 
 fn emit_bool_stmt(ctx: &CodegenCtx, scope: &mut Scope, stmt: &Stmt) -> TokenStream {
+    let has_ps = matches!(stmt, Stmt::Command(cmd) if cmd.args.iter().any(word_has_proc_subst));
+    let inner = emit_bool_stmt_inner(ctx, scope, stmt);
+    if has_ps {
+        quote! {
+            {
+                let __ps_mark = __shell.proc_subst_mark();
+                let __ps_ok = #inner;
+                __shell.cleanup_proc_subst(__ps_mark);
+                __ps_ok
+            }
+        }
+    } else {
+        inner
+    }
+}
+
+fn emit_bool_stmt_inner(ctx: &CodegenCtx, scope: &mut Scope, stmt: &Stmt) -> TokenStream {
     match stmt {
         Stmt::Command(cmd)
             if cmd
@@ -2729,7 +3753,7 @@ fn emit_bool_stmt(ctx: &CodegenCtx, scope: &mut Scope, stmt: &Stmt) -> TokenStre
 
                 let (args_setup, args_slice) = emit_command_args_setup(scope, effective_args);
 
-                if !bypass_fns {
+                if !bypass_fns && !ctx.redefined_functions.contains(&effective_name.raw) {
                     if let Some(fn_ident) = ctx.functions.get(&effective_name.raw) {
                         let call_block = emit_direct_fn_call(
                             scope,
@@ -2756,14 +3780,23 @@ fn emit_bool_stmt(ctx: &CodegenCtx, scope: &mut Scope, stmt: &Stmt) -> TokenStre
                     .map(|a| emit_cmd_env_assignment(scope, a))
                     .collect();
 
-                let is_dynamic_cmd =
-                    is_quoted_all_args(effective_name) || word_has_dynamic_parts(effective_name);
+                let is_dynamic_cmd = is_quoted_all_args(effective_name)
+                    || word_has_dynamic_parts(effective_name)
+                    || (!bypass_fns && ctx.redefined_functions.contains(&effective_name.raw));
                 let shell_arg = if scope.in_function {
                     quote! { __shell }
                 } else {
                     quote! { &mut __shell }
                 };
                 let post_sync = emit_post_call_sync(scope);
+                let (src_pre_sync, src_post_sync) =
+                    if matches!(effective_name.raw.as_str(), "source" | ".") {
+                        emit_local_vars_sync(scope)
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
+                let read_sync = emit_read_vars_sync(scope, &effective_name.raw, effective_args);
+                let has_extra_sync = !src_pre_sync.is_empty() || !read_sync.is_empty();
 
                 let inner_bool = if cmd.redirects.is_empty() {
                     let core_bool = if is_dynamic_cmd && !bypass_fns {
@@ -2773,6 +3806,16 @@ fn emit_bool_stmt(ctx: &CodegenCtx, scope: &mut Scope, stmt: &Stmt) -> TokenStre
                                 __rc == 0
                             } else {
                                 __shell.run_command(#prog_ref, #args_slice).is_ok_and(|__rc| __rc == 0)
+                            }
+                        }
+                    } else if has_extra_sync {
+                        quote! {
+                            {
+                                #(#src_pre_sync)*
+                                let __cmd_res = __shell.run_command(#prog_ref, #args_slice);
+                                #(#src_post_sync)*
+                                #read_sync
+                                __cmd_res.is_ok_and(|__rc| __rc == 0)
                             }
                         }
                     } else {
@@ -2810,10 +3853,46 @@ fn emit_bool_stmt(ctx: &CodegenCtx, scope: &mut Scope, stmt: &Stmt) -> TokenStre
                 } else {
                     let (redir_bindings, redirect_specs) =
                         emit_redirect_specs_with_bindings(scope, &cmd.redirects);
-                    let run_redir = quote! {
-                        __shell
-                            .run_command_with_redirects(#prog_ref, #args_slice, &[], &[#(#redirect_specs),*])
-                            .is_ok_and(|__rc| __rc == 0)
+                    let redirect_specs_in = redirect_specs.clone();
+                    let redirect_specs_out = redirect_specs.clone();
+                    let run_ext_redir = if has_extra_sync {
+                        quote! {
+                            #(#src_pre_sync)*
+                            let __cmd_res = __shell
+                                .run_command_with_redirects(#prog_ref, #args_slice, &[], &[#(#redirect_specs),*]);
+                            #(#src_post_sync)*
+                            #read_sync
+                            __cmd_res.is_ok_and(|__rc| __rc == 0)
+                        }
+                    } else {
+                        quote! {
+                            __shell
+                                .run_command_with_redirects(#prog_ref, #args_slice, &[], &[#(#redirect_specs),*])
+                                .is_ok_and(|__rc| __rc == 0)
+                        }
+                    };
+                    let run_redir = if is_dynamic_cmd && !bypass_fns {
+                        quote! {
+                            let __saved_dyn_stdin = __shell.peek_stdin_state();
+                            __shell.push_stdin_from_redirects(&[#(#redirect_specs_in),*])?;
+                            __shell.push_stdout_capture();
+                            __shell.push_stderr_capture();
+                            if let Some(__rc) = __dispatch_dynamic_fn(#shell_arg, #prog_ref, #args_slice)? {
+                                let __dyn_out = __shell.pop_stdout_capture_raw();
+                                let __dyn_err = __shell.pop_stderr_capture_raw();
+                                __shell.set_stdin_state(__saved_dyn_stdin);
+                                __shell.apply_captured_stdio_redirects(&__dyn_out, &__dyn_err, &[#(#redirect_specs_out),*])?;
+                                #post_sync
+                                __rc == 0
+                            } else {
+                                let _ = __shell.pop_stdout_capture_raw();
+                                let _ = __shell.pop_stderr_capture_raw();
+                                __shell.set_stdin_state(__saved_dyn_stdin);
+                                #run_ext_redir
+                            }
+                        }
+                    } else {
+                        run_ext_redir
                     };
                     if can_be_empty_noop {
                         let (_, redirect_specs_empty) =
@@ -2861,6 +3940,15 @@ fn emit_bool_stmt(ctx: &CodegenCtx, scope: &mut Scope, stmt: &Stmt) -> TokenStre
             }
         }
         Stmt::Pipeline(pipeline) => emit_pipeline_bool(ctx, scope, pipeline),
+        Stmt::Background(bg) => {
+            let s = emit_background_stmt(ctx, scope, &bg.inner);
+            quote! {
+                {
+                    #s
+                    __shell.last_status == 0
+                }
+            }
+        }
         Stmt::Assign(a) => {
             let s = emit_assignment_with(scope, a);
             quote! {
@@ -2877,7 +3965,7 @@ fn emit_bool_stmt(ctx: &CodegenCtx, scope: &mut Scope, stmt: &Stmt) -> TokenStre
             quote! {
                 {
                     #s
-                    true
+                    __shell.last_status == 0
                 }
             }
         }
@@ -2895,24 +3983,19 @@ fn emit_post_call_sync(scope: &Scope) -> TokenStream {
             if binding.readonly {
                 return None;
             }
+            let lhs_assign = var_assign_lhs(scope, bash_name, &binding.ident);
             match binding.ty {
-                VarType::OwnedString => {
-                    let ident = &binding.ident;
-                    Some(quote! {
-                        if let Some(__v) = __shell.get_var(#bash_name) {
-                            #ident = __v.to_owned();
-                        }
-                    })
-                }
-                VarType::OwnedArray => {
-                    let ident = &binding.ident;
-                    Some(quote! {
-                        let __arr = __shell.get_array(#bash_name);
-                        if !__arr.is_empty() {
-                            #ident = __arr.to_vec();
-                        }
-                    })
-                }
+                VarType::OwnedString => Some(quote! {
+                    if let Some(__v) = __shell.get_var(#bash_name) {
+                        #lhs_assign = __v.to_owned();
+                    }
+                }),
+                VarType::OwnedArray => Some(quote! {
+                    let __arr = __shell.get_array(#bash_name);
+                    if !__arr.is_empty() {
+                        #lhs_assign = __arr.to_vec();
+                    }
+                }),
                 VarType::StrSlice => None,
             }
         })
@@ -3065,7 +4148,9 @@ fn collect_pipeline_stages(scope: &Scope, pipeline: &PipelineStmt) -> Option<Vec
             || word_needs_globbing(name_word)
             || is_quoted_all_args(name_word)
             || word_has_dynamic_parts(name_word)
-            || cmd.args.iter().any(word_needs_expansion)
+            || cmd.args.iter().any(|w| {
+                word_needs_expansion(w) || word_has_command_subst(w) || word_has_proc_subst(w)
+            })
         {
             return None;
         }
@@ -3110,6 +4195,18 @@ fn emit_word_string_expr(scope: &Scope, word: &Word) -> TokenStream {
             WordPart::Literal(lit) => return quote! { String::from(#lit) },
             WordPart::VarRef(name) => return emit_var_string_expr(scope, name, line),
             WordPart::CommandSubst(stmt) => return emit_command_subst_expr(scope, stmt, &word.raw),
+            WordPart::ProcessSubst { read, stmt } => {
+                if *read {
+                    let bytes_expr = emit_command_subst_raw_bytes_expr(scope, stmt, &word.raw);
+                    return quote! {
+                        {
+                            let __ps_bytes = #bytes_expr;
+                            __shell.create_proc_subst_file(&__ps_bytes)?
+                        }
+                    };
+                }
+                return quote! { String::from("/dev/null") };
+            }
             WordPart::ArithExpansion(expr) => {
                 let eval_i64 = emit_arith_eval_i64(scope, expr);
                 return quote! { (#eval_i64).to_string() };
@@ -3120,10 +4217,21 @@ fn emit_word_string_expr(scope: &Scope, word: &Word) -> TokenStream {
         }
     }
 
+    let has_complex_part = word.parts.iter().any(|p| {
+        matches!(
+            p,
+            WordPart::CommandSubst(_)
+                | WordPart::ProcessSubst { .. }
+                | WordPart::ArithExpansion(_)
+                | WordPart::ParamExpansion { .. }
+        )
+    });
+
     let mut fmt_str = String::new();
     let mut fmt_args = Vec::new();
-    for part in &word.parts {
-        match part {
+    let mut pre_bindings = Vec::new();
+    for (idx, part) in word.parts.iter().enumerate() {
+        let expr = match part {
             WordPart::Literal(lit) => {
                 for ch in lit.chars() {
                     match ch {
@@ -3132,28 +4240,62 @@ fn emit_word_string_expr(scope: &Scope, word: &Word) -> TokenStream {
                         _ => fmt_str.push(ch),
                     }
                 }
+                continue;
             }
             WordPart::VarRef(name) => {
                 fmt_str.push_str("{}");
-                fmt_args.push(emit_var_fmt_expr(scope, name, line));
+                let e = emit_var_fmt_expr(scope, name, line);
+                if has_complex_part {
+                    quote! { (#e).to_string() }
+                } else {
+                    e
+                }
             }
             WordPart::CommandSubst(stmt) => {
                 fmt_str.push_str("{}");
-                fmt_args.push(emit_command_subst_expr(scope, stmt, &word.raw));
+                emit_command_subst_expr(scope, stmt, &word.raw)
+            }
+            WordPart::ProcessSubst { read, stmt } => {
+                fmt_str.push_str("{}");
+                if *read {
+                    let bytes_expr = emit_command_subst_raw_bytes_expr(scope, stmt, &word.raw);
+                    quote! {
+                        {
+                            let __ps_bytes = #bytes_expr;
+                            __shell.create_proc_subst_file(&__ps_bytes)?
+                        }
+                    }
+                } else {
+                    quote! { String::from("/dev/null") }
+                }
             }
             WordPart::ArithExpansion(expr) => {
                 fmt_str.push_str("{}");
-                fmt_args.push(emit_arith_eval_i64(scope, expr));
+                emit_arith_eval_i64(scope, expr)
             }
             WordPart::ParamExpansion { name, op } => {
                 fmt_str.push_str("{}");
-                fmt_args.push(emit_param_expansion_expr(scope, name, op, line));
+                emit_param_expansion_expr(scope, name, op, line)
             }
+        };
+        if has_complex_part {
+            let tmp = format_ident!("__fmt_arg_{idx}");
+            pre_bindings.push(quote! { let #tmp = #expr; });
+            fmt_args.push(quote! { #tmp });
+        } else {
+            fmt_args.push(expr);
         }
     }
 
-    quote! {
-        format!(#fmt_str, #(#fmt_args),*)
+    if pre_bindings.is_empty() {
+        quote! {
+            format!(#fmt_str, #(#fmt_args),*)
+        }
+    } else {
+        quote! {{
+            #(#pre_bindings)*
+            format!(#fmt_str, #(#fmt_args),*)
+        }}
     }
 }
 
@@ -3419,15 +4561,24 @@ fn stmt_uses_in_process_capture(functions: &HashMap<String, syn::Ident>, stmt: &
         }
 }
 
-fn emit_in_process_subst_block(scope: &Scope, stmt: &Stmt, raw: bool) -> TokenStream {
+#[derive(Clone, Copy)]
+enum SubstCaptureKind {
+    TrimmedString,
+    RawBytes,
+}
+
+fn emit_in_process_subst_block_kind(
+    scope: &Scope,
+    stmt: &Stmt,
+    kind: SubstCaptureKind,
+) -> TokenStream {
     let ctx = CodegenCtx::subshell_from_scope(scope);
     let mut subst_scope = scope.clone();
     subst_scope.unguarded = true;
     let body = emit_stmt(&ctx, &mut subst_scope, stmt);
-    let pop_expr = if raw {
-        quote! { String::from_utf8_lossy(&__shell.pop_stdout_capture_raw()).into_owned() }
-    } else {
-        quote! { __shell.pop_stdout_capture() }
+    let pop_expr = match kind {
+        SubstCaptureKind::RawBytes => quote! { __shell.pop_stdout_capture_raw() },
+        SubstCaptureKind::TrimmedString => quote! { __shell.pop_stdout_capture() },
     };
     quote! {
         {
@@ -3445,9 +4596,22 @@ fn emit_in_process_subst_block(scope: &Scope, stmt: &Stmt, raw: bool) -> TokenSt
     }
 }
 
-fn emit_command_subst_raw_expr(scope: &Scope, stmt: &Stmt, fallback_raw: &str) -> TokenStream {
+fn emit_in_process_subst_block(scope: &Scope, stmt: &Stmt, raw: bool) -> TokenStream {
+    if raw {
+        let block = emit_in_process_subst_block_kind(scope, stmt, SubstCaptureKind::RawBytes);
+        quote! { String::from_utf8_lossy(&#block).into_owned() }
+    } else {
+        emit_in_process_subst_block_kind(scope, stmt, SubstCaptureKind::TrimmedString)
+    }
+}
+
+fn emit_command_subst_raw_bytes_expr(
+    scope: &Scope,
+    stmt: &Stmt,
+    fallback_raw: &str,
+) -> TokenStream {
     if stmt_uses_in_process_capture(&scope.functions, stmt) {
-        return emit_in_process_subst_block(scope, stmt, true);
+        return emit_in_process_subst_block_kind(scope, stmt, SubstCaptureKind::RawBytes);
     }
 
     if let Stmt::Command(cmd) = stmt {
@@ -3465,12 +4629,13 @@ fn emit_command_subst_raw_expr(scope: &Scope, stmt: &Stmt, fallback_raw: &str) -
                     .iter()
                     .map(|w| emit_word_str_expr(scope, w))
                     .collect();
-                return quote! { bash2rust_runtime::command_subst_raw(#prog, &[#(#args),*])?.0 };
+                return quote! { bash2rust_runtime::command_subst_raw_bytes(#prog, &[#(#args),*])?.0 };
             }
-            return emit_in_process_subst_block(scope, stmt, true);
+            return emit_in_process_subst_block_kind(scope, stmt, SubstCaptureKind::RawBytes);
         }
     }
-    emit_command_subst_expr(scope, stmt, fallback_raw)
+    let str_expr = emit_command_subst_expr(scope, stmt, fallback_raw);
+    quote! { (#str_expr).into_bytes() }
 }
 
 fn emit_command_subst_expr(scope: &Scope, stmt: &Stmt, fallback_raw: &str) -> TokenStream {
@@ -3708,6 +4873,43 @@ fn emit_param_target_str_expr(scope: &Scope, name: &str, line: usize) -> TokenSt
     }
 }
 
+fn emit_param_replace_runtime_call(
+    val_expr: TokenStream,
+    pat_ident: TokenStream,
+    repl_ident: TokenStream,
+    replace_all: bool,
+    anchor: bash2rust_ir::ReplaceAnchor,
+) -> TokenStream {
+    match anchor {
+        bash2rust_ir::ReplaceAnchor::None => quote! {
+            bash2rust_runtime::param_replace(
+                #val_expr,
+                #pat_ident,
+                #repl_ident,
+                #replace_all,
+            )
+        },
+        bash2rust_ir::ReplaceAnchor::Prefix => quote! {
+            bash2rust_runtime::param_replace_anchored(
+                #val_expr,
+                #pat_ident,
+                #repl_ident,
+                #replace_all,
+                "prefix",
+            )
+        },
+        bash2rust_ir::ReplaceAnchor::Suffix => quote! {
+            bash2rust_runtime::param_replace_anchored(
+                #val_expr,
+                #pat_ident,
+                #repl_ident,
+                #replace_all,
+                "suffix",
+            )
+        },
+    }
+}
+
 fn emit_param_expansion_expr(
     scope: &Scope,
     name: &str,
@@ -3827,6 +5029,7 @@ fn emit_param_expansion_expr(
             pattern,
             replacement,
             replace_all,
+            anchor,
         } => {
             let elem_expr = emit_param_expansion_expr(
                 scope,
@@ -3838,17 +5041,19 @@ fn emit_param_expansion_expr(
             );
             let pat_expr = emit_word_string_expr(scope, pattern);
             let repl_expr = emit_word_string_expr(scope, replacement);
+            let call = emit_param_replace_runtime_call(
+                quote! { __val.as_str() },
+                quote! { __pat.as_str() },
+                quote! { __repl.as_str() },
+                *replace_all,
+                *anchor,
+            );
             quote! {
                 {
                     let __val = #elem_expr;
                     let __pat = #pat_expr;
                     let __repl = #repl_expr;
-                    bash2rust_runtime::param_replace(
-                        __val.as_str(),
-                        __pat.as_str(),
-                        __repl.as_str(),
-                        #replace_all,
-                    )
+                    #call
                 }
             }
         }
@@ -3892,9 +5097,17 @@ fn emit_param_expansion_expr(
             pattern,
             replacement,
             replace_all,
+            anchor,
         } => {
             let pat_expr = emit_word_string_expr(scope, pattern);
             let repl_expr = emit_word_string_expr(scope, replacement);
+            let call = emit_param_replace_runtime_call(
+                quote! { __s },
+                quote! { __pat.as_str() },
+                quote! { __repl.as_str() },
+                *replace_all,
+                *anchor,
+            );
             quote! {
                 {
                     let __pat = #pat_expr;
@@ -3902,7 +5115,7 @@ fn emit_param_expansion_expr(
                     __shell
                         .get_array(#name)
                         .iter()
-                        .map(|__s| bash2rust_runtime::param_replace(__s, __pat.as_str(), __repl.as_str(), #replace_all))
+                        .map(|__s| #call)
                         .collect::<Vec<_>>()
                         .join(" ")
                 }
@@ -3959,24 +5172,25 @@ fn emit_param_expansion_expr(
             pattern,
             replacement,
             replace_all,
+            anchor,
         } => {
             let pat_expr = emit_word_string_expr(scope, pattern);
             let repl_expr = emit_word_string_expr(scope, replacement);
             if name == "*" {
+                let call = emit_param_replace_runtime_call(
+                    quote! { __a },
+                    quote! { __pat.as_str() },
+                    quote! { __repl.as_str() },
+                    *replace_all,
+                    *anchor,
+                );
                 return quote! {
                     {
                         let __pat = #pat_expr;
                         let __repl = #repl_expr;
                         let __mapped: Vec<String> = args
                             .iter()
-                            .map(|__a| {
-                                bash2rust_runtime::param_replace(
-                                    __a,
-                                    __pat.as_str(),
-                                    __repl.as_str(),
-                                    #replace_all,
-                                )
-                            })
+                            .map(|__a| #call)
                             .collect();
                         let __refs: Vec<&str> = __mapped.iter().map(String::as_str).collect();
                         __shell.join_positional_args(&__refs)
@@ -3984,17 +5198,19 @@ fn emit_param_expansion_expr(
                 };
             }
             let val_expr = emit_param_target_str_expr(scope, name, line);
+            let call = emit_param_replace_runtime_call(
+                quote! { __val.as_str() },
+                quote! { __pat.as_str() },
+                quote! { __repl.as_str() },
+                *replace_all,
+                *anchor,
+            );
             quote! {
                 {
                     let __val = #val_expr;
                     let __pat = #pat_expr;
                     let __repl = #repl_expr;
-                    bash2rust_runtime::param_replace(
-                        __val.as_str(),
-                        __pat.as_str(),
-                        __repl.as_str(),
-                        #replace_all,
-                    )
+                    #call
                 }
             }
         }
@@ -4089,11 +5305,13 @@ fn emit_param_expansion_expr(
             let def_expr = emit_word_string_expr(scope, default);
             if let Some(binding) = scope.get(name) {
                 let ident = &binding.ident;
-                if *colon {
+                let lhs_assign = var_assign_lhs(scope, name, ident);
+                if *colon && !binding.readonly {
+                    let sync_call = emit_local_var_pre_sync(scope, name, quote! { #ident.clone() });
                     quote! {
                         if #ident.is_empty() {
-                            #ident = #def_expr;
-                            __shell.set_var(#name, #ident.clone());
+                            #lhs_assign = #def_expr;
+                            #sync_call
                         }
                         #ident.clone()
                     }
@@ -4284,37 +5502,72 @@ fn emit_arith_eval_i64(scope: &Scope, expr: &str) -> TokenStream {
     if let Some(pure) = try_emit_pure_arith_i64(scope, expr) {
         return pure;
     }
+    let expanded_word = if expr.contains('$') {
+        let w = bash2rust_parser::lower::parse_arith_word(expr);
+        if w.parts.iter().any(|p| !matches!(p, WordPart::Literal(_))) {
+            Some(emit_word_string_expr(scope, &w))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let mut pre_sync = Vec::new();
     let mut post_sync = Vec::new();
-    let has_dollar = expr.contains('$');
+    let mut arith_idents = HashSet::new();
+    let mut has_dollar = false;
+    collect_arith_idents(expr, &mut arith_idents, &mut has_dollar);
     for (bash_name, binding) in &scope.vars {
-        if has_dollar || expr.contains(bash_name.as_str()) {
+        if has_dollar || arith_idents.contains(bash_name.as_str()) {
             let ident = &binding.ident;
+            let lhs_assign = var_assign_lhs(scope, bash_name, ident);
             match binding.ty {
                 VarType::OwnedString => {
-                    pre_sync.push(quote! { __shell.set_var(#bash_name, #ident.clone()); });
-                    post_sync.push(quote! {
-                        if let Some(__v) = __shell.get_var(#bash_name) {
-                            #ident = __v.to_owned();
-                        }
-                    });
+                    pre_sync.push(emit_local_var_pre_sync(
+                        scope,
+                        bash_name,
+                        quote! { #ident.clone() },
+                    ));
+                    if !binding.readonly {
+                        post_sync.push(quote! {
+                            if let Some(__v) = __shell.get_var(#bash_name) {
+                                #lhs_assign = __v.to_owned();
+                            }
+                        });
+                    }
                 }
                 VarType::StrSlice => {
-                    pre_sync.push(quote! { __shell.set_var(#bash_name, #ident); });
+                    pre_sync.push(emit_local_var_pre_sync(scope, bash_name, quote! { #ident }));
                 }
                 VarType::OwnedArray => {
-                    pre_sync.push(quote! { __shell.set_array(#bash_name, #ident.clone()); });
-                    post_sync.push(quote! {
-                        #ident = __shell.get_array(#bash_name).to_vec();
-                    });
+                    pre_sync.push(emit_local_array_pre_sync(
+                        scope,
+                        bash_name,
+                        quote! { #ident.clone() },
+                    ));
+                    if !binding.readonly {
+                        post_sync.push(quote! {
+                            #lhs_assign = __shell.get_array(#bash_name).to_vec();
+                        });
+                    }
                 }
             }
         }
     }
+    let eval_call = if let Some(word_expr) = expanded_word {
+        quote! {
+            let __arith_expr = #word_expr;
+            let __res = __shell.eval_arith(&__arith_expr);
+        }
+    } else {
+        quote! {
+            let __res = __shell.eval_arith(#expr);
+        }
+    };
     quote! {
         {
             #(#pre_sync)*
-            let __res = __shell.eval_arith(#expr);
+            #eval_call
             #(#post_sync)*
             __res
         }
@@ -4593,22 +5846,23 @@ fn emit_expanded_word_vec(scope: &Scope, words: &[Word], vec_ident: TokenStream)
                     pattern,
                     replacement,
                     replace_all,
+                    anchor,
                 } => {
                     let pat_expr = emit_word_string_expr(scope, pattern);
                     let repl_expr = emit_word_string_expr(scope, replacement);
+                    let call = emit_param_replace_runtime_call(
+                        quote! { __s },
+                        quote! { __pat.as_str() },
+                        quote! { __repl.as_str() },
+                        *replace_all,
+                        *anchor,
+                    );
                     stmts.push(quote! {
                         {
                             let __pat = #pat_expr;
                             let __repl = #repl_expr;
                             #vec_ident.extend(
-                                __shell.get_array(#arr_name).iter().map(|__s| {
-                                    bash2rust_runtime::param_replace(
-                                        __s,
-                                        __pat.as_str(),
-                                        __repl.as_str(),
-                                        #replace_all,
-                                    )
-                                }),
+                                __shell.get_array(#arr_name).iter().map(|__s| #call),
                             );
                         }
                     });

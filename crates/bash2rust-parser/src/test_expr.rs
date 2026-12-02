@@ -149,8 +149,24 @@ fn is_binary_op(op: &str) -> Option<BinaryTestOp> {
         "-gt" => Some(BinaryTestOp::IntGt),
         "-ge" => Some(BinaryTestOp::IntGe),
         "=~" => Some(BinaryTestOp::RegexMatch),
+        "<" => Some(BinaryTestOp::StrLt),
+        ">" => Some(BinaryTestOp::StrGt),
         _ => None,
     }
+}
+
+fn escape_ere_meta(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '[' | ']' | '{' | '}' | '(' | ')' | '*' | '+' | '?' | '^' | '$' | '|'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn is_fully_quoted(word: &Word) -> bool {
@@ -277,6 +293,26 @@ pub(crate) fn lower_extended_test(
                 ast::BinaryPredicate::StringContainsSubstring if is_b2r_regex => {
                     BinaryTestOp::RegexMatch
                 }
+                ast::BinaryPredicate::StringContainsSubstring => {
+                    if is_fully_quoted(&rhs_word) {
+                        BinaryTestOp::StrContains
+                    } else {
+                        if rhs_word.parts.len() == rhs_word.part_quoted.len() {
+                            for (part, quoted) in
+                                rhs_word.parts.iter_mut().zip(rhs_word.part_quoted.iter())
+                            {
+                                if *quoted {
+                                    if let bash2rust_ir::WordPart::Literal(s) = part {
+                                        *s = escape_ere_meta(s);
+                                    }
+                                }
+                            }
+                        }
+                        BinaryTestOp::RegexMatch
+                    }
+                }
+                ast::BinaryPredicate::LeftSortsBeforeRight => BinaryTestOp::StrLt,
+                ast::BinaryPredicate::LeftSortsAfterRight => BinaryTestOp::StrGt,
                 ast::BinaryPredicate::ArithmeticEqualTo => BinaryTestOp::IntEq,
                 ast::BinaryPredicate::ArithmeticNotEqualTo => BinaryTestOp::IntNe,
                 ast::BinaryPredicate::ArithmeticLessThan => BinaryTestOp::IntLt,

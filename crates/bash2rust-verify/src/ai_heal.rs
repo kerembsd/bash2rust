@@ -356,6 +356,16 @@ fn translate_stmt_initial<'a>(
                 )
                 .await?;
             }
+            Stmt::Background(bg) => {
+                translate_stmt_initial(
+                    &mut bg.inner,
+                    provider,
+                    prev_codes,
+                    translated_nodes,
+                    first_syn_err,
+                )
+                .await?;
+            }
             Stmt::Source { body, .. } => {
                 if let Some(block) = body {
                     translate_block_initial(
@@ -548,6 +558,9 @@ fn repair_stmt<'a>(
             }
             Stmt::Block(block) => {
                 repair_block(block, provider, prev_codes, compiler_error, idx).await?;
+            }
+            Stmt::Background(bg) => {
+                repair_stmt(&mut bg.inner, provider, prev_codes, compiler_error, idx).await?;
             }
             Stmt::Source { body, .. } => {
                 if let Some(block) = body {

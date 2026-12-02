@@ -4,6 +4,7 @@ pub mod error;
 pub mod lower;
 mod test_expr;
 
+use std::cell::RefCell;
 use std::io::BufReader;
 use std::path::Path;
 
@@ -13,11 +14,95 @@ use brush_parser::{ast, Parser, ParserOptions, SourceInfo};
 pub use error::{format_unsupported_diagnostic, BashDiagnostic, LowerError, ParserError};
 pub use lower::lower_program;
 
+struct SourceEntry {
+    text: String,
+    // Populated only for non-ASCII sources: `brush_parser`'s `SourcePosition.index`
+    // counts Unicode scalar values (`char`), not UTF-8 bytes.
+    line_byte_starts: Option<Vec<usize>>,
+}
+
+thread_local! {
+    static SOURCE_STACK: RefCell<Vec<SourceEntry>> = const { RefCell::new(Vec::new()) };
+}
+
+fn with_source_text<T>(source: &str, f: impl FnOnce() -> T) -> T {
+    struct PopGuard;
+    impl Drop for PopGuard {
+        fn drop(&mut self) {
+            SOURCE_STACK.with(|stack| {
+                stack.borrow_mut().pop();
+            });
+        }
+    }
+
+    let line_byte_starts = if source.is_ascii() {
+        None
+    } else {
+        let mut starts = vec![0usize];
+        for (idx, b) in source.bytes().enumerate() {
+            if b == b'\n' {
+                starts.push(idx + 1);
+            }
+        }
+        Some(starts)
+    };
+    SOURCE_STACK.with(|stack| {
+        stack.borrow_mut().push(SourceEntry {
+            text: source.to_owned(),
+            line_byte_starts,
+        });
+    });
+    let _guard = PopGuard;
+    f()
+}
+
+fn pos_to_byte_offset(
+    text: &str,
+    lines: &[usize],
+    pos: &brush_parser::SourcePosition,
+) -> Option<usize> {
+    let line_start = *lines.get(pos.line.checked_sub(1)?)?;
+    let col_offset = pos.column.checked_sub(1)?;
+    let mut byte_idx = line_start;
+    let mut count = 0usize;
+    for ch in text[line_start..].chars() {
+        if count == col_offset {
+            return Some(byte_idx);
+        }
+        if ch == '\n' {
+            return None;
+        }
+        byte_idx += ch.len_utf8();
+        count += 1;
+    }
+    (count == col_offset).then_some(byte_idx)
+}
+
+pub(crate) fn with_current_source_slice<R>(
+    span: &brush_parser::SourceSpan,
+    f: impl FnOnce(&str) -> Option<R>,
+) -> Option<R> {
+    SOURCE_STACK.with(|stack| {
+        let borrowed = stack.borrow();
+        let entry = borrowed.last()?;
+        let (start_b, end_b) = match &entry.line_byte_starts {
+            None => (span.start.index, span.end.index),
+            Some(lines) => (
+                pos_to_byte_offset(&entry.text, lines, &span.start)?,
+                pos_to_byte_offset(&entry.text, lines, &span.end)?,
+            ),
+        };
+        let slice = entry.text.get(start_b..end_b)?;
+        f(slice)
+    })
+}
+
 /// A parsed Bash script retaining its [`SourceInfo`] and [`ast::Program`].
 #[derive(Debug, Clone)]
 pub struct ParsedScript {
     pub source_info: SourceInfo,
     pub program: ast::Program,
+    pub(crate) normalized_source: String,
 }
 
 /// Parses an in-memory Bash source string using `brush-parser`.
@@ -43,6 +128,7 @@ pub fn parse_str(
             source: source_name_str,
         },
         program,
+        normalized_source: normalized,
     })
 }
 
@@ -66,6 +152,7 @@ pub fn parse_file(path: impl AsRef<Path>) -> Result<ParsedScript, ParserError> {
     Ok(ParsedScript {
         source_info: SourceInfo::from(path_ref.to_path_buf()),
         program,
+        normalized_source: normalized,
     })
 }
 
@@ -312,28 +399,70 @@ fn normalize_extended_test_regex(source: &str) -> String {
                 out.push(bytes[i] as char);
                 i += 1;
             }
-            if i < bytes.len() && !matches!(bytes[i], b'\'' | b'"') {
-                // Read the regex token until unescaped whitespace outside parens/brackets
+            if i < bytes.len() {
                 let start = i;
                 let mut paren_depth = 0usize;
                 let mut bracket_depth = 0usize;
+                let mut in_single = false;
+                let mut in_double = false;
+                let mut has_unquoted_meta = false;
                 while i < bytes.len() {
-                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    let b = bytes[i];
+                    if in_single {
+                        if b == b'\'' {
+                            in_single = false;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if in_double {
+                        if b == b'\\' && i + 1 < bytes.len() {
+                            i += 2;
+                            continue;
+                        }
+                        if b == b'"' {
+                            in_double = false;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if b == b'\\' && i + 1 < bytes.len() {
                         i += 2;
                         continue;
                     }
-                    if bytes[i] == b'[' {
+                    if b == b'\'' {
+                        in_single = true;
+                        i += 1;
+                        continue;
+                    }
+                    if b == b'"' {
+                        in_double = true;
+                        i += 1;
+                        continue;
+                    }
+                    if b == b'[' {
                         bracket_depth += 1;
-                    } else if bytes[i] == b']' && bracket_depth > 0 {
+                    } else if b == b']' && bracket_depth > 0 {
                         bracket_depth -= 1;
                     } else if bracket_depth == 0 {
-                        if bytes[i] == b'(' {
+                        if b == b'(' {
                             paren_depth += 1;
-                        } else if bytes[i] == b')' && paren_depth > 0 {
-                            paren_depth -= 1;
+                            has_unquoted_meta = true;
+                        } else if b == b')' {
+                            if paren_depth > 0 {
+                                paren_depth -= 1;
+                            } else {
+                                break;
+                            }
+                            has_unquoted_meta = true;
+                        } else if b == b'|' && paren_depth == 0 && bytes[i..].starts_with(b"||") {
+                            break;
+                        } else if b == b'|' {
+                            has_unquoted_meta = true;
                         } else if paren_depth == 0
-                            && (matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r')
-                                || bytes[i..].starts_with(b"]]"))
+                            && (matches!(b, b' ' | b'\t' | b'\n' | b'\r')
+                                || bytes[i..].starts_with(b"]]")
+                                || bytes[i..].starts_with(b"&&"))
                         {
                             break;
                         }
@@ -341,15 +470,9 @@ fn normalize_extended_test_regex(source: &str) -> String {
                     i += 1;
                 }
                 let tok = &source[start..i];
-                if tok.contains('(') || tok.contains(')') || tok.contains('|') {
+                if has_unquoted_meta {
                     out.push_str("\"__B2R_REGEX__");
-                    for ch in tok.chars() {
-                        if ch == '"' {
-                            out.push_str("\\\"");
-                        } else {
-                            out.push(ch);
-                        }
-                    }
+                    append_regex_tok_for_double_quote(&mut out, tok);
                     out.push('"');
                 } else {
                     out.push_str(tok);
@@ -366,20 +489,67 @@ fn normalize_extended_test_regex(source: &str) -> String {
     out
 }
 
+fn append_regex_tok_for_double_quote(out: &mut String, tok: &str) {
+    let mut chars = tok.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else if matches!(ch, '\\' | '$' | '`' | '"') {
+                out.push('\\');
+                out.push(ch);
+            } else {
+                out.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                out.push('\\');
+                if let Some(next_ch) = chars.next() {
+                    out.push(next_ch);
+                }
+            } else if ch == '"' {
+                in_double = false;
+            } else {
+                out.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '\\' => {
+                out.push('\\');
+                if let Some(next_ch) = chars.next() {
+                    out.push(next_ch);
+                }
+            }
+            _ => out.push(ch),
+        }
+    }
+}
+
 /// Parses an in-memory Bash source string and lowers it directly into [`IrProgram`].
 pub fn parse_str_to_ir(
     source: &str,
     source_name: impl Into<String>,
 ) -> Result<IrProgram, LowerError> {
     let parsed = parse_str(source, source_name)?;
-    lower_program(&parsed.program, parsed.source_info.source)
+    with_source_text(&parsed.normalized_source, || {
+        lower_program(&parsed.program, parsed.source_info.source)
+    })
 }
 
 /// Reads, parses, and lowers a Bash script file into [`IrProgram`].
 pub fn parse_file_to_ir(path: impl AsRef<Path>) -> Result<IrProgram, LowerError> {
     let path_ref = path.as_ref();
     let parsed = parse_file(path_ref)?;
-    let mut ir = lower_program(&parsed.program, parsed.source_info.source)?;
+    let mut ir = with_source_text(&parsed.normalized_source, || {
+        lower_program(&parsed.program, parsed.source_info.source)
+    })?;
     if let Some(base_dir) = path_ref.parent() {
         let mut stack = Vec::new();
         if let Ok(canon) = std::fs::canonicalize(path_ref) {
@@ -424,7 +594,12 @@ fn resolve_static_sources(
                             if !include_stack.contains(&canon) {
                                 if let Ok(parsed) = parse_file(&canon) {
                                     if let Ok(mut inc_ir) =
-                                        lower_program(&parsed.program, parsed.source_info.source)
+                                        with_source_text(&parsed.normalized_source, || {
+                                            lower_program(
+                                                &parsed.program,
+                                                parsed.source_info.source,
+                                            )
+                                        })
                                     {
                                         include_stack.push(canon.clone());
                                         let inc_dir = canon.parent().unwrap_or(base_dir);
@@ -475,6 +650,13 @@ fn resolve_static_sources(
             Stmt::Block(b) => {
                 resolve_static_sources(&mut b.statements, base_dir, include_stack);
             }
+            Stmt::Background(bg) => {
+                resolve_static_sources(
+                    std::slice::from_mut(bg.inner.as_mut()),
+                    base_dir,
+                    include_stack,
+                );
+            }
             Stmt::AndOr(ao) => {
                 resolve_static_sources(
                     std::slice::from_mut(ao.first.as_mut()),
@@ -491,5 +673,276 @@ fn resolve_static_sources(
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_str_to_ir;
+
+    #[test]
+    fn parses_mixed_unquoted_and_quoted_regex_in_extended_test() {
+        let src = r#"#!/usr/bin/env bash
+if [[ "$server_hello" =~ (New|Reused)", "(SSLv[23]|TLSv1(\.[0-3])?(\/SSLv3)?)", Cipher is "([A-Z0-9]+-[A-Za-z0-9\-]+|TLS_[A-Za-z0-9_]+) ]]; then
+    echo "matched1"
+elif [[ "$server_hello" =~ (New|Reused)", TLSv1.3, Cipher is "TLS_[A-Z0-9_]+ ]]; then
+    echo "matched2"
+fi
+! "$connect_success" && [[ "$server_hello" =~ (New|Reused)", "(SSLv[23]|TLSv1(\.[0-3])?(\/SSLv3)?)", Cipher is "([A-Z0-9]+-[A-Za-z0-9\-]+|TLS_[A-Za-z0-9_]+) ]] && connect_success=true
+"#;
+        let ir = parse_str_to_ir(src, "mixed_regex.sh").expect("parse mixed regex");
+        assert_eq!(ir.statements.len(), 2);
+    }
+
+    #[test]
+    fn unquoted_heredoc_preserves_quotes_and_expands_vars() {
+        let src = r#"cat << EOF
+"$PROG_NAME [options]" doesn't skip '$PROG_NAME'
+literal 'quotes' stay intact
+EOF
+"#;
+        let ir = parse_str_to_ir(src, "heredoc_quotes.sh").expect("parse heredoc");
+        let bash2rust_ir::Stmt::Command(cmd) = &ir.statements[0] else {
+            panic!("expected command");
+        };
+        let parts = &cmd.redirects[0].target.parts;
+        assert!(
+            matches!(&parts[0], bash2rust_ir::WordPart::Literal(s) if s == "\""),
+            "expected opening quote preserved: {parts:?}"
+        );
+        let var_count = parts
+            .iter()
+            .filter(|p| matches!(p, bash2rust_ir::WordPart::VarRef(n) if n == "PROG_NAME"))
+            .count();
+        assert_eq!(var_count, 2, "expected both $PROG_NAME expanded: {parts:?}");
+        assert!(
+            parts
+                .iter()
+                .any(|p| matches!(p, bash2rust_ir::WordPart::Literal(s) if s.contains("doesn't")))
+                && parts.iter().any(
+                    |p| matches!(p, bash2rust_ir::WordPart::Literal(s) if s.contains("'quotes'"))
+                ),
+            "expected apostrophes and single quotes preserved: {parts:?}"
+        );
+    }
+
+    #[test]
+    fn preserves_alt_spacing_and_unescapes_param_colon() {
+        let src = r#"printf " %-33s${SHOW_EACH_C:+  %-0s}"
+NODE="${NODE/https\:\/\/\//}"
+"#;
+        let ir = parse_str_to_ir(src, "param_fixes.sh").expect("parse");
+        let bash2rust_ir::Stmt::Command(cmd) = &ir.statements[0] else {
+            panic!("expected printf command");
+        };
+        assert_eq!(cmd.args[0].raw, "\" %-33s${SHOW_EACH_C:+  %-0s}\"");
+        assert!(
+            cmd.args[0].parts.iter().any(|p| matches!(
+                p,
+                bash2rust_ir::WordPart::ParamExpansion {
+                    op: bash2rust_ir::ParamExpansionOp::UseAlt { alt, colon: true },
+                    ..
+                } if alt.raw == "  %-0s"
+            )),
+            "expected two leading spaces in UseAlt: {:?}",
+            cmd.args[0].parts
+        );
+
+        let bash2rust_ir::Stmt::Assign(assign) = &ir.statements[1] else {
+            panic!("expected NODE assignment");
+        };
+        let bash2rust_ir::AssignValue::Scalar(val_word) = &assign.value else {
+            panic!("expected scalar assignment");
+        };
+        assert!(
+            val_word.parts.iter().any(|p| matches!(
+                p,
+                bash2rust_ir::WordPart::ParamExpansion {
+                    op: bash2rust_ir::ParamExpansionOp::Replace {
+                        pattern,
+                        replacement,
+                        replace_all: false,
+                        anchor: bash2rust_ir::ReplaceAnchor::None,
+                    },
+                    ..
+                } if replacement.raw.is_empty() && pattern.raw == "https:///"
+            )),
+            "expected unescaped https:/// pattern: {:?}",
+            val_word.parts
+        );
+
+        let assign_src = r#"# © testssl — non-ASCII prefix
+line+="$(printf -- " %-33s${SHOW_EACH_C:+  %-0s}" "$ossl_cipher")"
+"#;
+        let assign_ir = parse_str_to_ir(assign_src, "assign_alt.sh").expect("parse");
+        let bash2rust_ir::Stmt::Assign(line_assign) = &assign_ir.statements[0] else {
+            panic!("expected assign");
+        };
+        let bash2rust_ir::AssignValue::Scalar(line_word) = &line_assign.value else {
+            panic!("expected scalar");
+        };
+        let bash2rust_ir::WordPart::CommandSubst(inner_stmt) = &line_word.parts[0] else {
+            panic!("expected command subst: {:?}", line_word.parts);
+        };
+        let bash2rust_ir::Stmt::Command(inner_cmd) = inner_stmt.as_ref() else {
+            panic!("expected inner command");
+        };
+        assert_eq!(inner_cmd.args[1].raw, "\" %-33s${SHOW_EACH_C:+  %-0s}\"");
+    }
+
+    #[test]
+    fn lowers_background_special_vars_and_rw_dup_input_redirects() {
+        let src = r#"echo $$ &
+echo $!
+exec 5<>/dev/tcp/127.0.0.1/443
+cat <&5
+exec 5<&-
+"#;
+        let ir = parse_str_to_ir(src, "bg_and_fds.sh").expect("parse");
+        assert!(matches!(
+            ir.statements[0],
+            bash2rust_ir::Stmt::Background(_)
+        ));
+        let bash2rust_ir::Stmt::Command(c1) = &ir.statements[1] else {
+            panic!("expected echo $!");
+        };
+        assert!(matches!(
+            c1.args[0].parts.as_slice(),
+            [bash2rust_ir::WordPart::VarRef(v)] if v == "!"
+        ));
+        let bash2rust_ir::Stmt::Command(c2) = &ir.statements[2] else {
+            panic!("expected exec 5<>");
+        };
+        assert_eq!(c2.redirects[0].fd, Some(5));
+        assert_eq!(c2.redirects[0].kind, bash2rust_ir::RedirectKind::ReadWrite);
+        let bash2rust_ir::Stmt::Command(c3) = &ir.statements[3] else {
+            panic!("expected cat <&5");
+        };
+        assert_eq!(
+            c3.redirects[0].kind,
+            bash2rust_ir::RedirectKind::DupInput { target_fd: 5 }
+        );
+        let bash2rust_ir::Stmt::Command(c4) = &ir.statements[4] else {
+            panic!("expected exec 5<&-");
+        };
+        assert_eq!(c4.redirects[0].kind, bash2rust_ir::RedirectKind::CloseFd);
+    }
+
+    #[test]
+    fn lowers_round5_tests_replace_anchors_braces_and_locale_dq() {
+        let src = r#"[[ "$eku" =~ "TLS Web Server" ]]
+[[ "$caa" =~ '.'$ ]]
+[[ ! "$a" > "$b" ]]
+x="${x// /{}"
+y="${y//'{\"'/'" "'}"
+z="${z/#$m}"
+w="${w/%suf/rep}"
+u="${u/\#1/Q}"
+cat <<<$"$hpkp_matches"
+"#;
+        let ir = parse_str_to_ir(src, "round5.sh").expect("parse");
+        let serialized = serde_json::to_string(&ir).expect("json");
+        assert!(
+            !serialized.contains("\"unsupported\""),
+            "unexpected unsupported node: {serialized}"
+        );
+        assert!(matches!(
+            &ir.statements[0],
+            bash2rust_ir::Stmt::Test(t)
+                if matches!(&t.expr, bash2rust_ir::TestExpr::Binary { op: bash2rust_ir::BinaryTestOp::StrContains, .. })
+        ));
+        assert!(matches!(
+            &ir.statements[1],
+            bash2rust_ir::Stmt::Test(t)
+                if matches!(&t.expr, bash2rust_ir::TestExpr::Binary { op: bash2rust_ir::BinaryTestOp::RegexMatch, rhs, .. }
+                    if matches!(rhs.parts.as_slice(), [bash2rust_ir::WordPart::Literal(a), bash2rust_ir::WordPart::Literal(b)] if a == "\\." && b == "$"))
+        ));
+        assert!(matches!(
+            &ir.statements[2],
+            bash2rust_ir::Stmt::Test(t)
+                if matches!(&t.expr, bash2rust_ir::TestExpr::Not(inner)
+                    if matches!(inner.as_ref(), bash2rust_ir::TestExpr::Binary { op: bash2rust_ir::BinaryTestOp::StrGt, .. }))
+        ));
+
+        let check_replace = |idx: usize, expected_anchor: bash2rust_ir::ReplaceAnchor| {
+            let bash2rust_ir::Stmt::Assign(a) = &ir.statements[idx] else {
+                panic!("expected assign at {idx}");
+            };
+            let bash2rust_ir::AssignValue::Scalar(w) = &a.value else {
+                panic!("expected scalar at {idx}");
+            };
+            assert!(
+                w.parts.iter().any(|p| matches!(
+                    p,
+                    bash2rust_ir::WordPart::ParamExpansion {
+                        op: bash2rust_ir::ParamExpansionOp::Replace { anchor, .. },
+                        ..
+                    } if *anchor == expected_anchor
+                )),
+                "unexpected parts at {idx}: {:?}",
+                w.parts
+            );
+        };
+        check_replace(3, bash2rust_ir::ReplaceAnchor::None);
+        check_replace(4, bash2rust_ir::ReplaceAnchor::None);
+        check_replace(5, bash2rust_ir::ReplaceAnchor::Prefix);
+        check_replace(6, bash2rust_ir::ReplaceAnchor::Suffix);
+        check_replace(7, bash2rust_ir::ReplaceAnchor::None);
+        let bash2rust_ir::Stmt::Command(cat_cmd) = &ir.statements[8] else {
+            panic!("expected cat <<<$\"$hpkp_matches\"");
+        };
+        assert!(
+            matches!(
+                cat_cmd.redirects[0].target.parts.as_slice(),
+                [bash2rust_ir::WordPart::VarRef(v)] if v == "hpkp_matches"
+            ),
+            "unexpected locale dq target parts: {:?}",
+            cat_cmd.redirects[0].target.parts
+        );
+
+        let nested_src = r#"a="${1#"${1%%[![:space:]]*}"}"
+b="${1%"${1##*[![:space:]]}"}"
+c="${hsts_age_sec#"${hsts_age_sec%%[!\"]*}"}"
+d="${hsts_age_sec%"${hsts_age_sec##*[!\"]}"}"
+e="${header_output#"${header:2}"}"
+TLS_CLIENT_HELLO="${TLS_CLIENT_HELLO//\\x0\\/\\x00\\}"
+"#;
+        let nested_ir = parse_str_to_ir(nested_src, "nested_trim.sh").expect("parse");
+        for (i, stmt) in nested_ir.statements.iter().enumerate() {
+            let bash2rust_ir::Stmt::Assign(a) = stmt else {
+                panic!("expected assign at {i}");
+            };
+            let bash2rust_ir::AssignValue::Scalar(w) = &a.value else {
+                panic!("expected scalar at {i}");
+            };
+            assert!(
+                w.parts
+                    .iter()
+                    .any(|p| matches!(p, bash2rust_ir::WordPart::ParamExpansion { .. })),
+                "expected structured ParamExpansion at {i}, got: {:?}",
+                w.parts
+            );
+        }
+
+        let ps_src = r#"openssl verify -CAfile <(cat "${ADDTL[@]}" "$bundle") "$cert"
+kx[nr]+=" $(read_dhbits)"
+"#;
+        let ps_ir = parse_str_to_ir(ps_src, "proc_subst_arg.sh").expect("parse");
+        let bash2rust_ir::Stmt::Command(ocmd) = &ps_ir.statements[0] else {
+            panic!("expected openssl command");
+        };
+        assert_eq!(ocmd.args.len(), 4);
+        assert!(matches!(
+            ocmd.args[2].parts.as_slice(),
+            [bash2rust_ir::WordPart::ProcessSubst { read: true, .. }]
+        ));
+        let bash2rust_ir::Stmt::Assign(kx_assign) = &ps_ir.statements[1] else {
+            panic!("expected kx assign");
+        };
+        assert!(kx_assign.append);
+        assert!(matches!(
+            kx_assign.target,
+            bash2rust_ir::AssignTarget::ArrayElement { .. }
+        ));
     }
 }

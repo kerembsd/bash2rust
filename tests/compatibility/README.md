@@ -1,6 +1,6 @@
 # Bash Compatibility Test Corpus
 
-This directory contains **56 self-contained, deterministic Bash scripts** covering 12 core semantic categories for differential testing between system `bash` and `bash2rust`.
+This directory contains **59 self-contained, deterministic Bash scripts** covering 12 core semantic categories for differential testing between system `bash` and `bash2rust`.
 
 All scripts:
 - Start with `#!/usr/bin/env bash` and pass `bash -n`.
@@ -65,3 +65,6 @@ All scripts:
 | 54 | `54_neofetch_param_and_arith.sh` | Arithmetic & C-Style Loops | `${*//[[:space:]]/}`, `${arr[idx]/pat/rep}`, `$'...'` quoted glob escaping, `((${h/ *} == 0))`, `$(...)` in `$((...))`, `arr[idx]++`, and `[[ -O ]]`. |
 | 55 | `55_acme_sh_regressions.sh` | Redirections & Stderr | `eval_arith` indirect variable expansion, unquoted `$VAR` command splitting, `eval` stderr redirects, default `IFS`, and dynamic `source` `type`/`command -v` + redirects. |
 | 56 | `56_acme_pipe_stdin_and_subshell_return.sh` | Subshells | Pipeline POSIX stdin preservation across non-reading `$(...)` probes, output-only fn redirects, and subshell `return` exit codes. |
+| 57 | `57_testssl_param_exp_arrays_and_regex.sh` | Case & Parameter Expansion | `declare -i`/`local -i` caller isolation, `read arr[idx]`, `arr[i]+=`, anchored param replacement/trim, POSIX glob classes, and ERE `^[][...]` (`# requires-bash: 4.0`). |
+| 58 | `58_testssl_redirects_proc_subst_and_heredoc.sh` | Redirections & Stderr | Unquoted heredoc interpolation, `<(cmd)` binary octets, `while ... <<<` with inner redirect, custom FD `<>` R/W, and loopback `/dev/tcp` socket (`# requires-bash: 4.0`). |
+| 59 | `59_testssl_arith_cfor_jobs_and_kill_l.sh` | Arithmetic & C-Style Loops | C-style `for ((;;))` step on `continue`, `kill -l` pipeline/signal lookup, `&`/`wait` exit codes, and `local old_ifs=$IFS` preservation. |

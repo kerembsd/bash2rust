@@ -6,11 +6,12 @@ pub mod stmt;
 
 pub use expr::{
     ArithExpr, ArrayItem, AssignTarget, AssignValue, Assignment, CaseModifyMode, ParamExpansionOp,
-    VarQualifier, Word, WordPart,
+    ReplaceAnchor, VarQualifier, Word, WordPart,
 };
 pub use span::{SourcePos, SourceSpan};
 pub use stmt::{
-    AndOrItem, AndOrStmt, ArithForStmt, BinaryTestOp, Block, CaseItem, CaseStmt, CommandCall,
-    ElifBranch, FileTestOp, ForStmt, FunctionDef, IfStmt, IrProgram, LogicalOp, LoopKind, LoopStmt,
-    PipelineStmt, Redirect, RedirectKind, Stmt, TestExpr, TestStmt, UnaryTestOp,
+    AndOrItem, AndOrStmt, ArithForStmt, BackgroundStmt, BinaryTestOp, Block, CaseItem, CaseStmt,
+    CommandCall, ElifBranch, FileTestOp, ForStmt, FunctionDef, IfStmt, IrProgram, LogicalOp,
+    LoopKind, LoopStmt, PipelineStmt, Redirect, RedirectKind, Stmt, TestExpr, TestStmt,
+    UnaryTestOp,
 };

@@ -196,3 +196,118 @@ fn differential_redirected_source() {
     let _ = std::fs::remove_dir_all(&dir);
     res.expect("redirected source match");
 }
+
+#[test]
+fn differential_proc_subst_binary_array_append_and_local_scope() {
+    let dir = std::env::temp_dir().join(format!("bash2rust_r7_diff_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let main = dir.join("main_r7.sh");
+    std::fs::write(
+        &main,
+        r#"#!/usr/bin/env bash
+hex_bin() { printf '\xff\x00\xfe'; }
+wc -c < <(hex_bin)
+cat <(printf 'hello') | tr a-z A-Z
+kx=("Kx=ECDH")
+kx[0]+=" 253"
+echo "${kx[0]}"
+callee() {
+    local ret=""
+    local i=0
+    if true; then ret=""; fi
+    i=$(( i + ret + 1 ))
+}
+caller() {
+    local -i ret=7
+    callee
+    echo "ret=$ret"
+}
+caller
+"#,
+    )
+    .expect("write main_r7");
+    let res = assert_differential_match(&main);
+    let _ = std::fs::remove_dir_all(&dir);
+    res.expect("r7 differential match");
+}
+
+#[test]
+fn differential_arith_for_continue_runs_step() {
+    let dir = std::env::temp_dir().join(format!("bash2rust_r8_arith_for_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let main = dir.join("main_arith_for.sh");
+    std::fs::write(
+        &main,
+        r#"#!/usr/bin/env bash
+out=""
+for (( i=0; i < 6; i++ )); do
+    if (( i % 2 == 0 )); then
+        continue
+    fi
+    out+="$i,"
+    if (( i == 3 )); then
+        break
+    fi
+done
+echo "out=$out:i=$i"
+"#,
+    )
+    .expect("write main_arith_for");
+    let res = assert_differential_match(&main);
+    let _ = std::fs::remove_dir_all(&dir);
+    res.expect("arith_for continue match");
+}
+
+#[test]
+fn differential_while_true_body_read_with_inner_herestring() {
+    let dir = std::env::temp_dir().join(format!("bash2rust_r9_loop_stdin_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let main = dir.join("main_loop_stdin.sh");
+    std::fs::write(
+        &main,
+        r#"#!/usr/bin/env bash
+allcookies=$'a=123\nb=BIGIP\nc=ok'
+while true; do
+    IFS='=' read -r cookiename cookievalue || break
+    [[ -z "$cookiename" ]] && break
+    if grep -Eq 'BIGIP' <<< "$cookievalue"; then
+        echo "hit:$cookiename=$cookievalue"
+    else
+        echo "skip:$cookiename=$cookievalue"
+    fi
+done <<< "$allcookies"
+echo "done"
+"#,
+    )
+    .expect("write main_loop_stdin");
+    let res = assert_differential_match(&main);
+    let _ = std::fs::remove_dir_all(&dir);
+    res.expect("while body read with inner herestring match");
+}
+
+#[test]
+fn differential_decl_builtin_preserves_unsplit_ifs_and_glob_rhs() {
+    let dir = std::env::temp_dir().join(format!("bash2rust_r10_decl_ifs_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let main = dir.join("main_decl_ifs.sh");
+    std::fs::write(
+        &main,
+        r#"#!/usr/bin/env bash
+run_rating() {
+    local old_ifs=$IFS sorted_reasons sorted_warnings
+    local glob_lit=*
+    IFS=':'
+    IFS=$old_ifs
+    for i in 1 2 3 4; do
+        printf "-"
+    done
+    printf "|[%s]|[%s]\n" "$old_ifs" "$glob_lit"
+}
+run_rating
+"#,
+    )
+    .expect("write main_decl_ifs");
+    let res = assert_differential_match(&main);
+    let _ = std::fs::remove_dir_all(&dir);
+    res.expect("decl builtin unsplit IFS match");
+}
